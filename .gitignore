@@ -1,0 +1,7 @@
+/target/
+/.work/
+.DS_Store
+__pycache__/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

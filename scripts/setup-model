@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Install a pinned local sem model from verified local files or Hugging Face."""
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+MODEL = "potion-base-32M"
+MODELS = {
+    "potion-base-32M": "1e5a03f8eeb2c98b928fbbd846f22f816360919f",
+    "potion-code-16M-v2": "e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
+}
+
+def location(var, fallback):
+    return Path(os.environ.get(var) or fallback)
+
+def matches(path, digest):
+    if not path.is_file():
+        return False
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest() == digest
+
+def main():
+    home = Path.home()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, help="also look for pinned assets in this directory")
+    parser.add_argument("--model", choices=MODELS, default=MODEL)
+    args = parser.parse_args()
+    model = args.model
+    revision = MODELS[model]
+    manifest = Path(__file__).resolve().parent / "checksums" / f"{model}.sha256"
+    digests = {}
+    for line in manifest.read_text(encoding="ascii").splitlines():
+        digest, name = line.split()
+        digests[name] = digest
+    if set(digests) != {"config.json", "tokenizer.json", "model.safetensors"}:
+        raise SystemExit(f"Unexpected model assets in {manifest}")
+    dest = location("XDG_DATA_HOME", home / ".local/share") / "sem-rs/models" / model
+    hf = location("HF_HOME", location("XDG_CACHE_HOME", home / ".cache") / "huggingface")
+    hub = location("HF_HUB_CACHE", hf / "hub") / ("models--minishlab--" + model)
+    sources = [p for p in [args.source, hub / "snapshots" / revision,
+               location("XDG_CONFIG_HOME", home / ".config") / "sem/models" / model] if p]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".setup-", dir=dest.parent) as tmp:
+        stage = Path(tmp)
+        for name, digest in digests.items():
+            if matches(dest / name, digest):
+                continue
+            target = stage / name
+            source = next((d / name for d in sources if matches(d / name, digest)), None)
+            if source:
+                print(f"Reusing {source}", flush=True)
+                shutil.copyfile(source, target)
+            else:
+                print(f"Fetching {name} at {revision}", flush=True)
+                subprocess.run(["curl", "-fLsS", "--retry", "2", "-o", target,
+                                f"https://huggingface.co/minishlab/{model}/resolve/{revision}/{name}"], check=True)
+            if not matches(target, digest):
+                raise SystemExit(f"SHA-256 mismatch for {name}")
+        dest.mkdir(exist_ok=True)
+        for asset in stage.iterdir():
+            os.replace(asset, dest / asset.name)
+    print(dest)
+
+if __name__ == "__main__":
+    main()
