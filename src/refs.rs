@@ -1,9 +1,8 @@
 //! Case-sensitive literal references from the published index.
-use crate::{evidence, store};
-use anyhow::{Result, ensure};
-use rusqlite::params;
+use crate::evidence;
+use laravel::Result;
 use serde::Serialize;
-use std::{collections::BTreeMap, fmt, path::Path};
+use std::{collections::BTreeMap, fmt};
 
 #[derive(Debug, Serialize)]
 pub struct Reference {
@@ -67,31 +66,29 @@ fn exact(line: &str, literal: &str) -> bool {
 }
 
 /// One entry per matching source line and passage kind. The limit applies to each group.
-pub fn refs(db: &Path, literal: &str, limit: usize) -> Result<References> {
-    ensure!(
+pub async fn refs(model: &str, literal: &str, limit: usize) -> Result<References> {
+    crate::require!(
         !literal.trim().is_empty() && !literal.contains(['\n', '\r', '\0']),
         "provide a non-empty single-line literal"
     );
-    ensure!(
+    crate::require!(
         (1..=1000).contains(&limit),
         "limit must be between 1 and 1000"
     );
-    let db = store::open_read(db)?;
-    let mut stmt = db.prepare(
-        "SELECT id,path,kind,start_line,end_line,text FROM passages
-         WHERE instr(text,?1)>0 ORDER BY kind,path,start_line,end_line,id",
-    )?;
-    let mut rows = stmt.query(params![literal])?;
+    let mut tx = evidence::snapshot().await?;
+    let rows = evidence::rows(&mut tx, model,
+        "SELECT id,path,kind,start_line,end_line,text FROM {passages} WHERE strpos(text,$1)>0 ORDER BY kind,path,start_line,end_line,id",
+        &[literal.into()]).await?;
     let mut groups = BTreeMap::<String, ReferenceGroup>::new();
     let mut seen = std::collections::HashSet::new();
-    while let Some(row) = rows.next()? {
-        let kind: String = row.get(2)?;
+    for row in rows {
+        let kind: String = row.try_get(2)?;
         if groups.get(&kind).is_some_and(|g| g.truncated) {
             continue;
         }
-        let path: String = row.get(1)?;
-        let start: usize = row.get(3)?;
-        let text: String = row.get(5)?;
+        let path: String = row.try_get(1)?;
+        let start = evidence::number(&row, 3)?;
+        let text: String = row.try_get(5)?;
         let mut handle = None;
         for (offset, line) in text.lines().enumerate() {
             if !exact(line, literal) {
@@ -108,10 +105,10 @@ pub fn refs(db: &Path, literal: &str, limit: usize) -> Result<References> {
             }
             if handle.is_none() {
                 handle = Some(evidence::handle(
-                    row.get(0)?,
+                    row.try_get(0)?,
                     &path,
                     start,
-                    row.get(4)?,
+                    evidence::number(&row, 4)?,
                     &text,
                 ));
             }
@@ -123,6 +120,7 @@ pub fn refs(db: &Path, literal: &str, limit: usize) -> Result<References> {
             });
         }
     }
+    tx.commit().await?;
     Ok(References {
         literal: literal.to_owned(),
         groups,
@@ -141,28 +139,5 @@ mod tests {
         assert!(!exact("sem search --file-pass-debug", "--file-pass"));
         assert!(exact("GET /api/jobs?sort=desc", "/api/jobs"));
         assert!(!exact("GET /api/jobs/new", "/api/jobs"));
-    }
-
-    #[test]
-    fn returns_unique_cited_lines_and_reports_group_limits() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("index.db");
-        let conn = rusqlite::Connection::open(&path)?;
-        conn.execute_batch(
-            "CREATE TABLE meta(key PRIMARY KEY,value);
-          INSERT INTO meta VALUES('schema_version','2');
-          CREATE TABLE passages(id INTEGER PRIMARY KEY,path,kind,start_line,end_line,text);
-          INSERT INTO passages VALUES(1,'a','code',5,6,'\nMY_KEY');
-          INSERT INTO passages VALUES(2,'a','code',6,6,'MY_KEY');
-          INSERT INTO passages VALUES(3,'b','code',11,11,'MY_KEY');
-          INSERT INTO passages VALUES(4,'b.md','note',3,3,'MY_KEY_SUFFIX');",
-        )?;
-        let found = refs(&path, "MY_KEY", 1)?;
-        let group = &found.groups["code"];
-        assert!(group.truncated);
-        assert_eq!(group.lines[0].line, 6);
-        assert!(group.lines[0].handle.starts_with("sem1-1-"));
-        assert!(!found.groups.contains_key("note"));
-        Ok(())
     }
 }

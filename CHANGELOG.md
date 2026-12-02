@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.2.0
+
+Semlar now runs on Laravel for Rust with PostgreSQL and pgvector. The CLI and HTTP server share a local encoder and a transactional search index.
+
+- Search source with lexical, semantic, or hybrid ranking. Use `--explain` to inspect a hit and `--rerank` to improve passage selection within the highest-ranked file.
+- Use `semlar impact HANDLE` to list cited direct callers and tests. The HTTP API also serves search and token-budgeted context.
+- Batch up to 256 texts at `POST /api/embed`. JSON is the default. Numerical clients can request little-endian float32 with `"format":"f32le"`.
+
+**Upgrading from 0.1** requires a fresh PostgreSQL index. Keep the old SQLite database and binary to resolve existing citations. Enable pgvector, set `DATABASE_URL`, run `semlar migrate --force`, then reindex your source roots for each model. Invoke the `semlar` binary without arguments to start the server. Update clients using the old `/embed` route or the `sem` executable. [Build and migration guide](README.md#rebuild-an-index-from-01)
+
 ## 0.1.0
 
 Semlar's first public source release brings local code search and source citations to the command line.

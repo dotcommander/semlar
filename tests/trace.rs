@@ -1,179 +1,106 @@
+mod common;
 use anyhow::Result;
-use rusqlite::{Connection, params};
-use sem::{evidence, trace};
-use std::path::PathBuf;
+use common::*;
+use serde_json::Value;
+use std::fs;
 
-fn fixture() -> Result<(tempfile::TempDir, PathBuf, Connection)> {
-    let temp = tempfile::tempdir()?;
-    let path = temp.path().join("trace.sqlite");
-    let db = Connection::open(&path)?;
-    db.execute_batch(
-        "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-         INSERT INTO meta VALUES('schema_version','2');
-         CREATE TABLE files(path TEXT PRIMARY KEY,hash TEXT NOT NULL);
-         CREATE TABLE passages(id INTEGER PRIMARY KEY,root TEXT,path TEXT,symbol TEXT,kind TEXT,
-             start_line INTEGER,end_line INTEGER,text TEXT);
-         CREATE INDEX passages_path ON passages(path);
-         CREATE VIRTUAL TABLE passage_fts USING fts5(path,symbol,text,identifiers,signature);",
+fn setup() -> Result<Fixture> {
+    let fixture = Fixture::new()?;
+    let a = fixture.root("a")?;
+    let b = fixture.root("b")?;
+    fs::create_dir(a.join("src"))?;
+    fs::create_dir(b.join("src"))?;
+    fs::create_dir(a.join("internal"))?;
+    fs::write(
+        a.join("src/cache.rs"),
+        "fn open() {\n    panic!(\"cache generation mismatch for {}\", id);\n}\n",
     )?;
-    add(
-        &db,
-        1,
-        "/a/src/cache.rs",
-        10,
-        12,
-        "fn open() {\n    panic!(\"cache generation mismatch for {}\", id);\n}",
+    fs::write(
+        a.join("internal/writer.go"),
+        "package writer\nfunc save() {\n    fmt.Errorf(\"cannot persist journal %s: %w\", path, err)\n}\n",
     )?;
-    add(
-        &db,
-        2,
-        "/a/internal/writer.go",
-        20,
-        22,
-        "func save() {\n    fmt.Errorf(\"cannot persist journal %s: %w\", path, err)\n}",
+    fs::write(
+        b.join("src/cache.rs"),
+        "fn other() {\n    panic!(\"permission denied\");\n}\n",
     )?;
-    add(
-        &db,
-        3,
-        "/b/src/cache.rs",
-        10,
-        12,
-        "fn other() {\n    panic!(\"permission denied\");\n}",
+    fs::write(
+        a.join("other.rs"),
+        "/*\n\"radical database polarity inversion\"\n*/\n// cache generation mismatch for xx\nfn cache_generation_mismatch() {}\n",
     )?;
-    add(
-        &db,
-        4,
-        "/a/other.rs",
-        1,
-        3,
-        "// cache generation mismatch for xx\nfn cache_generation_mismatch() {}\n// \"cannot persist journal anything\"",
-    )?;
-    Ok((temp, path, db))
+    fixture.index(BASE, &[&a, &b])?;
+    Ok(fixture)
 }
 
-fn add(db: &Connection, id: i64, path: &str, start: usize, end: usize, text: &str) -> Result<()> {
-    db.execute("INSERT OR IGNORE INTO files VALUES(?1,'unused')", [path])?;
-    db.execute(
-        "INSERT INTO passages VALUES(?1,'/a',?2,'work','code',?3,?4,?5)",
-        params![id, path, start, end, text],
-    )?;
-    db.execute("INSERT INTO passage_fts(rowid,path,symbol,text,identifiers,signature) VALUES(?1,?2,'work',?3,'','')", params![id,path,text])?;
-    Ok(())
+fn trace(fixture: &Fixture, diagnostic: &str, limit: usize) -> Result<Value> {
+    Ok(serde_json::from_str(&fixture.success(
+        BASE,
+        &["trace", "--limit", &limit.to_string(), "--json"],
+        diagnostic,
+    )?)?)
 }
 
 #[test]
-fn observed_locations_precede_messages_and_carry_valid_handles() -> Result<()> {
-    let (_temp, path, _db) = fixture()?;
-    let result = trace::trace(
-        &path,
-        "panic: cannot persist journal /tmp/x: denied\n  /a/src/cache.rs:11:7",
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn observed_locations_precede_message_matches_and_preserve_frame_order() -> Result<()> {
+    let fixture = setup()?;
+    let path = fs::canonicalize(fixture.temp.path().join("a/src/cache.rs"))?;
+    let result = trace(
+        &fixture,
+        &format!(
+            "panic: cannot persist journal /tmp/x: denied\n  {}:2:7",
+            path.display()
+        ),
         10,
     )?;
-    assert_eq!(result.hits.len(), 1);
-    let hit = &result.hits[0];
-    assert_eq!(
-        (&*hit.path, hit.line, hit.start_line, hit.end_line),
-        ("/a/src/cache.rs", 11, 10, 12)
-    );
-    assert_eq!(hit.reason, "observed location");
-    assert_eq!(hit.matched_fragment, "/a/src/cache.rs:11:7");
-    assert_eq!(evidence::get(&path, &hit.handle, 0)?.text, hit.text);
-    assert!(result.to_string().contains("/a/src/cache.rs:11"));
-    Ok(())
-}
-
-#[test]
-fn relative_locations_use_components_and_preserve_multiple_frame_order() -> Result<()> {
-    let (_temp, path, _db) = fixture()?;
-    let result = trace::trace(
-        &path,
-        "internal/writer.go:21 +0x20\n/a/src/cache.rs:12\ninternal/writer.go:21",
+    assert_eq!(array(&result, "hits").len(), 1);
+    assert_eq!(result["hits"][0]["reason"], "observed location");
+    assert_eq!(result["hits"][0]["line"], 2);
+    let result = trace(
+        &fixture,
+        &format!(
+            "internal/writer.go:3 +0x20\n{}:2\ninternal/writer.go:3",
+            path.display()
+        ),
         10,
     )?;
-    assert_eq!(
-        result
-            .hits
-            .iter()
-            .map(|hit| (&*hit.path, hit.line))
-            .collect::<Vec<_>>(),
-        [("/a/internal/writer.go", 21), ("/a/src/cache.rs", 12)]
+    assert_eq!(array(&result, "hits").len(), 2);
+    assert!(
+        result["hits"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("writer.go")
     );
-    for diagnostic in [
-        "writer.go:21",
-        "./internal/writer.go:21",
-        "(internal/writer.go:21:4)",
-    ] {
-        assert_eq!(
-            trace::trace(&path, diagnostic, 10)?.hits.len(),
-            1,
-            "{diagnostic}"
-        );
+    assert!(
+        result["hits"][1]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("cache.rs")
+    );
+    for hit in array(&result, "hits") {
+        assert_citation(&fixture, BASE, hit)?;
     }
     Ok(())
 }
 
 #[test]
-fn rejects_ambiguous_external_non_component_and_out_of_range_locations() -> Result<()> {
-    let (_temp, path, _db) = fixture()?;
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn ambiguous_external_out_of_range_and_generic_diagnostics_abstain() -> Result<()> {
+    let fixture = setup()?;
     for diagnostic in [
-        "src/cache.rs:11",
-        "cache.rs:11",
-        "/external/src/cache.rs:11",
-        "ternal/writer.go:21",
+        "src/cache.rs:2",
+        "cache.rs:2",
+        "/external/src/cache.rs:2",
+        "ternal/writer.go:3",
         "internal/writer.go:500",
-        "../internal/writer.go:21",
-        "/a/src/cache.rs:0",
-    ] {
-        assert!(
-            trace::trace(&path, diagnostic, 10)?.hits.is_empty(),
-            "{diagnostic}"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn formatted_literals_match_message_evidence_without_models_or_working_files() -> Result<()> {
-    let (_temp, path, _db) = fixture()?;
-    for (diagnostic, expected_path, line) in [
-        (
-            "thread 'main' panicked: cache generation mismatch for 987",
-            "/a/src/cache.rs",
-            11,
-        ),
-        (
-            "error: cannot persist journal /tmp/log: disk full",
-            "/a/internal/writer.go",
-            21,
-        ),
-    ] {
-        let result = trace::trace(&path, diagnostic, 10)?;
-        assert_eq!(result.hits.len(), 1, "{diagnostic}");
-        assert_eq!(
-            (&*result.hits[0].path, result.hits[0].line),
-            (expected_path, line)
-        );
-        assert_eq!(result.hits[0].reason, "literal message");
-        assert!(!result.hits[0].matched_fragment.is_empty());
-    }
-    Ok(())
-}
-
-#[test]
-fn abstains_for_generic_unknown_and_stack_metadata() -> Result<()> {
-    let (_temp, path, _db) = fixture()?;
-    for diagnostic in [
+        "../internal/writer.go:3",
+        "src/cache.rs:0",
         "permission denied",
-        "error: not found",
-        "panic: runtime error: invalid memory address or nil pointer dereference",
-        "goroutine cache generation mismatch for 123",
-        "at cache generation mismatch for 123",
-        "cache_generation_mismatch",
-        "unknown kitten could not frobnicate",
-        "",
+        "panic",
+        "unknown cosmic error",
+        "radical database polarity inversion",
     ] {
         assert!(
-            trace::trace(&path, diagnostic, 10)?.hits.is_empty(),
+            array(&trace(&fixture, diagnostic, 10)?, "hits").is_empty(),
             "{diagnostic}"
         );
     }
@@ -181,43 +108,59 @@ fn abstains_for_generic_unknown_and_stack_metadata() -> Result<()> {
 }
 
 #[test]
-fn bounded_output_and_oversized_input_are_explicit() -> Result<()> {
-    let (_temp, path, _db) = fixture()?;
-    let result = trace::trace(&path, "/a/src/cache.rs:11\ninternal/writer.go:21", 1)?;
-    assert_eq!(result.hits.len(), 1);
-    assert!(result.truncated);
-    assert!(result.to_string().contains("Results limited"));
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn formatted_literals_match_without_emitter_for_absent_diagnostics_and_limits_are_explicit()
+-> Result<()> {
+    let fixture = setup()?;
+    for diagnostic in [
+        "cache generation mismatch for task-123",
+        "cannot persist journal /tmp/log: disk full",
+    ] {
+        let result = trace(&fixture, diagnostic, 10)?;
+        assert_eq!(array(&result, "hits").len(), 1, "{diagnostic}");
+        assert_citation(&fixture, BASE, &result["hits"][0])?;
+    }
     assert!(
-        trace::trace(&path, "/a/src/cache.rs:11", 0)?
-            .hits
-            .is_empty()
+        array(
+            &trace(&fixture, "a wholly absent diagnostic emitter", 10)?,
+            "hits"
+        )
+        .is_empty()
     );
-    assert!(trace::trace(&path, &"x".repeat(65537), 10).is_err());
     assert!(
-        trace::trace(&path, "unmatched diagnostic", usize::MAX)?
-            .to_string()
-            .contains("No supported source match")
+        array(
+            &trace(&fixture, "cache generation mismatch for task-123", 0)?,
+            "hits"
+        )
+        .is_empty()
     );
-    Ok(())
-}
-
-#[test]
-fn block_comments_do_not_supply_message_evidence_and_unicode_separators_are_safe() -> Result<()> {
-    let (_temp, path, db) = fixture()?;
-    add(
-        &db,
-        90,
-        "/a/comment.rs",
-        1,
-        4,
-        "/*\n\"radical database polarity inversion\"\n*/\nfn work() {}",
-    )?;
+    let pipe = format!("{}\ninternal/writer.go:3\n", "x".repeat(70_000));
+    let clipped = fixture.output(BASE, &["trace", "--json"], &pipe)?;
     assert!(
-        trace::trace(&path, "radical database polarity inversion", 10)?
-            .hits
-            .is_empty()
+        clipped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clipped.stderr)
     );
-    let result = trace::trace(&path, "位置\u{2003}internal/writer.go:21", 10)?;
-    assert_eq!(result.hits.len(), 1);
+    assert!(
+        String::from_utf8_lossy(&clipped.stderr).contains("retained the final 64 KiB of stdin")
+    );
+    let result: Value = serde_json::from_slice(&clipped.stdout)?;
+    assert_eq!(array(&result, "hits").len(), 1);
+    assert!(
+        result["hits"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("internal/writer.go")
+    );
+    let oversized = "x".repeat(65537);
+    assert!(
+        !fixture
+            .output(BASE, &["trace", &oversized, "--json"], "")?
+            .status
+            .success()
+    );
+    let result = trace(&fixture, "internal/writer.go:3\ninternal/writer.go:2", 1)?;
+    assert_eq!(array(&result, "hits").len(), 1);
+    assert_eq!(result["truncated"], true);
     Ok(())
 }

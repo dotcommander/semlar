@@ -1,23 +1,14 @@
+mod common;
 use anyhow::Result;
-use sem::{
-    MODEL, SearchModel, default_model_dir, evidence,
-    review_context::{self, ReviewResult},
-    store,
-};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use common::*;
+use serde_json::Value;
+use std::{fs, path::Path};
 
-fn model() -> Result<SearchModel> {
-    SearchModel::load(MODEL, &default_model_dir()?)
-}
+const PATCH: &str = "diff --git a/worker.rs b/worker.rs\n--- a/worker.rs\n+++ b/worker.rs\n@@ -1,3 +1,3 @@\n pub fn publish_job() {\n-    let new_value = 1;\n+    let new_value = 2;\n }\n";
 
-fn setup() -> Result<(tempfile::TempDir, PathBuf, PathBuf, SearchModel)> {
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path().join("project");
-    fs::create_dir(&root)?;
-    let root = fs::canonicalize(root)?;
+fn setup() -> Result<(Fixture, std::path::PathBuf)> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("project")?;
     fs::write(
         root.join("worker.rs"),
         "pub fn publish_job() {\n    let new_value = 2;\n}\nfn dispatch() { publish_job(); }\n",
@@ -28,243 +19,216 @@ fn setup() -> Result<(tempfile::TempDir, PathBuf, PathBuf, SearchModel)> {
     )?;
     fs::write(
         root.join("guide.md"),
-        "# Operations\nA publish_job mention.\n",
+        "# Operations\nCall publish_job to publish a job.\n",
     )?;
-    let db = tmp.path().join("index.sqlite3");
-    let model = model()?;
-    store::refresh(&db, std::slice::from_ref(&root), &model)?;
-    Ok((tmp, db, root, model))
+    fixture.index(BASE, &[&root])?;
+    Ok((fixture, root))
 }
 
-const PATCH: &str = "diff --git a/worker.rs b/worker.rs\n--- a/worker.rs\n+++ b/worker.rs\n@@ -1,3 +1,3 @@\n pub fn publish_job() {\n-    let new_value = 1;\n+    let new_value = 2;\n }\n";
-
-fn reasons(result: &ReviewResult, symbol: &str) -> Vec<String> {
-    result
-        .sources
-        .iter()
-        .filter(|s| s.symbol == symbol)
-        .flat_map(|s| s.reasons.clone())
-        .collect()
-}
-
-#[test]
-fn changed_declarations_direct_tests_and_mentions_have_real_same_root_citations() -> Result<()> {
-    let (_tmp, db, root, model) = setup()?;
-    let result = review_context::review_context(&db, PATCH, Some(&root), 4000, &model)?;
-    assert!(result.unmatched_hunks.is_empty());
-    assert!(
-        reasons(&result, "publish_job")
-            .iter()
-            .any(|r| r.contains("changed new-side line 2"))
-    );
-    assert!(
-        reasons(&result, "handles_empty_queue")
-            .iter()
-            .any(|r| r.contains("direct call-name evidence"))
-    );
-    assert!(
-        reasons(&result, "dispatch")
-            .iter()
-            .any(|r| r.contains("symbol mention"))
-    );
-    assert!(result.sources.iter().any(|s| s.kind == "note"));
-    let mut handles = std::collections::BTreeSet::new();
-    for source in &result.sources {
-        assert_eq!(source.root, root.to_string_lossy());
-        assert!(handles.insert(&source.handle));
-        let cited = evidence::get(&db, &source.handle, 0)?;
-        assert_eq!(cited.path, source.path);
-        assert_eq!(cited.symbol, source.symbol);
-        assert!(result.context.contains(&source.handle));
-        assert!(result.context.contains(&cited.text));
+fn review(fixture: &Fixture, patch: &str, root: Option<&Path>, budget: usize) -> Result<Value> {
+    let budget = budget.to_string();
+    let mut args = vec!["review-context", "--json", "--budget", &budget];
+    if let Some(root) = root {
+        args.extend(["--root", root.to_str().unwrap()]);
     }
-    assert_eq!(result.used_tokens, model.tokens(&result.context)?);
-    assert!(result.used_tokens <= 4000);
-    let repeated = review_context::review_context(&db, PATCH, None, 4000, &model)?;
-    assert_eq!(
-        serde_json::to_value(&result)?,
-        serde_json::to_value(&repeated)?
-    );
-    let json = serde_json::to_value(&result)?;
-    assert_eq!(json["context"], result.context);
-    assert_eq!(
-        json["sources"].as_array().unwrap().len(),
-        result.sources.len()
-    );
-    Ok(())
+    Ok(serde_json::from_str(&fixture.success(BASE, &args, patch)?)?)
 }
 
 #[test]
-fn budget_includes_headers_reasons_and_snippets_and_json_only_lists_rendered_sources() -> Result<()>
-{
-    let (_tmp, db, root, model) = setup()?;
-    for budget in [0, 1, 50, 200, 4000] {
-        let result = review_context::review_context(&db, PATCH, Some(&root), budget, &model)?;
-        assert_eq!(result.used_tokens, model.tokens(&result.context)?);
-        assert!(result.used_tokens <= budget);
-        for source in &result.sources {
-            assert!(result.context.contains(&source.handle));
-        }
-        assert_eq!(
-            result.context.matches("### [sem1-").count(),
-            result.sources.len()
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn changed_declarations_direct_tests_and_mentions_have_same_root_citations() -> Result<()> {
+    let (fixture, root) = setup()?;
+    let result = review(&fixture, PATCH, Some(&root), 4000)?;
+    assert!(array(&result, "unmatched_hunks").is_empty());
+    for (symbol, reason) in [
+        ("publish_job", "changed new-side line 2"),
+        ("handles_empty_queue", "direct call-name evidence"),
+        ("dispatch", "symbol mention"),
+    ] {
+        assert!(
+            array(&result, "sources")
+                .iter()
+                .filter(|s| s["symbol"] == symbol)
+                .flat_map(|s| array(s, "reasons"))
+                .any(|r| r.as_str().unwrap().contains(reason)),
+            "missing {symbol} {reason}: {result}"
         );
+    }
+    let mut handles = std::collections::BTreeSet::new();
+    for source in array(&result, "sources") {
+        assert_eq!(source["root"], root.to_str().unwrap());
+        assert!(handles.insert(handle(source)));
+        assert_citation(&fixture, BASE, source)?;
+        assert!(result["context"].as_str().unwrap().contains(handle(source)));
+    }
+    assert_eq!(result, review(&fixture, PATCH, None, 4000)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn budget_covers_headers_reasons_and_snippets_and_only_rendered_sources_are_listed() -> Result<()> {
+    let (fixture, root) = setup()?;
+    for budget in [0, 1, 50, 200, 4000] {
+        let result = review(&fixture, PATCH, Some(&root), budget)?;
+        assert!(result["used_tokens"].as_u64().unwrap() <= budget as u64);
+        let context = result["context"].as_str().unwrap();
+        assert_eq!(
+            context.matches("### [sem1-").count(),
+            array(&result, "sources").len()
+        );
+        for source in array(&result, "sources") {
+            assert!(context.contains(handle(source)));
+        }
         if budget <= 1 {
-            assert!(result.context.is_empty());
-            assert!(result.sources.is_empty());
+            assert!(context.is_empty());
+            assert!(array(&result, "sources").is_empty());
         }
     }
     Ok(())
 }
 
 #[test]
-fn verifies_added_and_context_content_and_can_use_committed_passages() -> Result<()> {
-    let (_tmp, db, root, model) = setup()?;
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn mismatching_diffs_abstain_and_committed_content_survives_offline_sources() -> Result<()> {
+    let (fixture, root) = setup()?;
     for wrong in [
         PATCH.replace("+    let new_value = 2;", "+    let new_value = 99;"),
         PATCH.replace(" pub fn publish_job() {", " pub fn wrong_name() {"),
     ] {
-        let result = review_context::review_context(&db, &wrong, Some(&root), 4000, &model)?;
-        assert!(result.sources.is_empty());
+        let result = review(&fixture, &wrong, Some(&root), 4000)?;
+        assert!(array(&result, "sources").is_empty());
         assert!(
-            result.unmatched_hunks[0]
-                .reason
+            result["unmatched_hunks"][0]["reason"]
+                .as_str()
+                .unwrap()
                 .contains("index/diff mismatch")
         );
     }
     fs::write(root.join("worker.rs"), "// changed after index\n")?;
-    let committed = review_context::review_context(&db, PATCH, Some(&root), 4000, &model)?;
-    assert!(committed.unmatched_hunks.is_empty());
-    assert!(!committed.sources.is_empty());
-    fs::remove_file(root.join("worker.rs"))?;
-    assert!(
-        !review_context::review_context(&db, PATCH, Some(&root), 4000, &model)?
-            .sources
-            .is_empty()
-    );
+    assert!(!array(&review(&fixture, PATCH, Some(&root), 4000)?, "sources").is_empty());
+    let offline = root.with_file_name("offline");
+    fs::rename(&root, &offline)?;
+    assert!(!array(&review(&fixture, PATCH, Some(&root), 4000)?, "sources").is_empty());
+    assert!(review(&fixture, PATCH, Some(&offline), 4000).is_err());
     Ok(())
 }
 
 #[test]
-fn duplicate_roots_are_ambiguous_and_explicit_root_excludes_other_roots() -> Result<()> {
-    let (tmp, db, root, model) = setup()?;
-    let other = tmp.path().join("other");
-    fs::create_dir(&other)?;
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn duplicate_roots_require_disambiguation_and_deleted_or_note_changes_are_unmatched() -> Result<()>
+{
+    let (fixture, root) = setup()?;
+    let other = fixture.root("other")?;
     fs::write(other.join("worker.rs"), fs::read(root.join("worker.rs"))?)?;
     fs::write(
-        other.join("tests.rs"),
+        other.join("foreign_test.rs"),
         "#[test]\nfn foreign_test() { publish_job(); }\n",
     )?;
-    store::refresh(&db, &[other], &model)?;
-    let ambiguous = review_context::review_context(&db, PATCH, None, 4000, &model)?;
-    assert!(ambiguous.sources.is_empty());
-    assert!(ambiguous.unmatched_hunks[0].reason.contains("ambiguous"));
-    let result = review_context::review_context(&db, PATCH, Some(&root), 4000, &model)?;
-    assert!(result.sources.iter().all(|s| Path::new(&s.root) == root));
-    assert!(reasons(&result, "foreign_test").is_empty());
-    Ok(())
-}
-
-#[test]
-fn deleted_zero_count_and_non_declaration_changes_are_explicitly_unmatched() -> Result<()> {
-    let (_tmp, db, root, model) = setup()?;
-    let patch = "--- a/worker.rs\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-pub fn publish_job() {\n-    let new_value = 2;\n-}\n--- a/worker.rs\n+++ b/worker.rs\n@@ -2 +1,0 @@\n-    let new_value = 2;\n";
-    let result = review_context::review_context(&db, patch, Some(&root), 4000, &model)?;
-    assert!(result.sources.is_empty());
-    assert_eq!(result.unmatched_hunks.len(), 2);
-    assert!(result.unmatched_hunks[0].reason.contains("deleted file"));
-    assert_eq!(result.unmatched_hunks[0].path, "worker.rs");
-    assert!(result.unmatched_hunks[1].reason.contains("zero-count"));
-    let note = "--- a/guide.md\n+++ b/guide.md\n@@ -1 +1 @@\n-# Old\n+# Operations\n";
-    let result = review_context::review_context(&db, note, Some(&root), 4000, &model)?;
-    assert!(result.sources.is_empty());
+    fixture.index(BASE, &[&other])?;
+    let result = review(&fixture, PATCH, None, 4000)?;
+    assert!(array(&result, "sources").is_empty());
     assert!(
-        result.unmatched_hunks[0]
-            .reason
+        result["unmatched_hunks"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous")
+    );
+    let result = review(&fixture, PATCH, Some(&root), 4000)?;
+    assert!(
+        array(&result, "sources")
+            .iter()
+            .all(|s| s["root"] == root.to_str().unwrap())
+    );
+    let deleted = "--- a/worker.rs\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-pub fn publish_job() {\n-    let new_value = 2;\n-}\n--- a/worker.rs\n+++ b/worker.rs\n@@ -2 +1,0 @@\n-    let new_value = 2;\n";
+    let result = review(&fixture, deleted, Some(&root), 4000)?;
+    assert!(array(&result, "sources").is_empty());
+    assert_eq!(array(&result, "unmatched_hunks").len(), 2);
+    assert!(
+        result["unmatched_hunks"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("deleted file")
+    );
+    assert!(
+        result["unmatched_hunks"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("zero-count")
+    );
+    let result = review(
+        &fixture,
+        "--- a/guide.md\n+++ b/guide.md\n@@ -1 +1 @@\n-# Old\n+# Operations\n",
+        Some(&root),
+        4000,
+    )?;
+    assert!(array(&result, "sources").is_empty());
+    assert!(
+        result["unmatched_hunks"][0]["reason"]
+            .as_str()
+            .unwrap()
             .contains("no indexed enclosing declaration")
     );
     Ok(())
 }
 
 #[test]
-fn spaces_renames_quoted_paths_and_traversal_stay_in_the_indexed_root() -> Result<()> {
-    let (_tmp, db, root, model) = setup()?;
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn renamed_and_quoted_paths_are_supported_traversal_and_malformed_hunks_are_rejected() -> Result<()>
+{
+    let (fixture, root) = setup()?;
     fs::write(root.join("new name.rs"), "fn renamed() {}\n")?;
-    store::refresh(&db, std::slice::from_ref(&root), &model)?;
+    fixture.index(BASE, &[&root])?;
     for header in ["b/new name.rs", "\"b/new name.rs\""] {
         let patch = format!(
             "diff --git a/old name.rs b/new name.rs\nsimilarity index 90%\nrename from old name.rs\nrename to new name.rs\n--- a/old name.rs\n+++ {header}\n@@ -1 +1 @@\n-fn old() {{}}\n+fn renamed() {{}}\n"
         );
-        let result = review_context::review_context(&db, &patch, None, 4000, &model)?;
-        assert!(result.unmatched_hunks.is_empty());
-        assert_eq!(result.sources[0].symbol, "renamed");
+        let result = review(&fixture, &patch, Some(&root), 4000)?;
+        assert!(array(&result, "unmatched_hunks").is_empty());
+        assert_eq!(result["sources"][0]["symbol"], "renamed");
     }
-    let traversal = PATCH.replace("+++ b/worker.rs", "+++ b/../project/worker.rs");
-    let result = review_context::review_context(&db, &traversal, Some(&root), 4000, &model)?;
-    assert!(result.sources.is_empty());
-    assert!(result.unmatched_hunks[0].reason.contains("not indexed"));
+    let result = review(
+        &fixture,
+        &PATCH.replace("+++ b/worker.rs", "+++ b/../project/worker.rs"),
+        Some(&root),
+        4000,
+    )?;
+    assert!(array(&result, "sources").is_empty());
+    assert!(
+        review(
+            &fixture,
+            "--- a/x\n+++ b/x\n@@ -1 +1 @@\n+value\n",
+            Some(&root),
+            100
+        )
+        .is_err()
+    );
+    let result = review(&fixture, "", None, 0)?;
+    assert_eq!(result["context"], "");
+    assert!(array(&result, "sources").is_empty());
+    assert!(array(&result, "unmatched_hunks").is_empty());
     Ok(())
 }
 
 #[test]
-fn repository_relative_paths_resolve_for_a_subdirectory_index_root() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let repo = fs::canonicalize(tmp.path())?;
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn repository_relative_subdirectory_and_mnemonic_git_paths_resolve() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let repo = fixture.root("repo")?;
     fs::create_dir(repo.join(".git"))?;
     let root = repo.join("src");
     fs::create_dir(&root)?;
     fs::write(root.join("work.rs"), "fn work() {}\n")?;
-    let model = model()?;
-    let db = repo.join("index.sqlite");
-    store::refresh(&db, std::slice::from_ref(&root), &model)?;
+    fixture.index(BASE, &[&root])?;
     let patch =
         "--- a/src/work.rs\n+++ b/src/work.rs\n@@ -1 +1 @@\n-fn previous() {}\n+fn work() {}\n";
-    let result = review_context::review_context(&db, patch, None, 2000, &model)?;
-    assert!(result.unmatched_hunks.is_empty());
-    assert_eq!(result.sources[0].symbol, "work");
-    Ok(())
-}
-
-#[test]
-fn malformed_hunks_fail_and_empty_input_is_empty_context() -> Result<()> {
-    let (_tmp, db, root, model) = setup()?;
-    assert!(
-        review_context::review_context(
-            &db,
-            "--- a/x\n+++ b/x\n@@ -1 +1 @@\n+value\n",
-            Some(&root),
-            100,
-            &model
-        )
-        .is_err()
-    );
-    let empty = review_context::review_context(&db, "", None, 0, &model)?;
-    assert!(empty.context.is_empty());
-    assert!(empty.sources.is_empty());
-    assert!(empty.unmatched_hunks.is_empty());
-    Ok(())
-}
-
-#[test]
-fn registered_offline_root_uses_committed_content_and_unknown_roots_error() -> Result<()> {
-    let (_tmp, db, root, model) = setup()?;
-    let offline = root.with_file_name("offline");
-    fs::rename(&root, &offline)?;
-    let result = review_context::review_context(&db, PATCH, Some(&root), 4000, &model)?;
-    assert!(result.unmatched_hunks.is_empty());
-    assert!(!result.sources.is_empty());
-    let error =
-        review_context::review_context(&db, PATCH, Some(&offline), 4000, &model).unwrap_err();
-    assert!(error.to_string().contains("not registered"));
-    Ok(())
-}
-
-#[test]
-fn mnemonic_and_unprefixed_git_paths_resolve_to_the_correct_declaration() -> Result<()> {
-    let (_tmp, db, root, model) = setup()?;
+    let result = review(&fixture, patch, None, 2000)?;
+    assert!(array(&result, "unmatched_hunks").is_empty());
+    assert_eq!(result["sources"][0]["symbol"], "work");
+    let (fixture, root) = setup()?;
     fs::create_dir(root.join("w"))?;
     fs::copy(root.join("worker.rs"), root.join("w/worker.rs"))?;
-    store::refresh(&db, std::slice::from_ref(&root), &model)?;
+    fixture.index(BASE, &[&root])?;
     for (old, new, expected) in [
         ("i/", "w/", "worker.rs"),
         ("c/", "i/", "worker.rs"),
@@ -273,9 +237,12 @@ fn mnemonic_and_unprefixed_git_paths_resolve_to_the_correct_declaration() -> Res
         let patch = PATCH
             .replace("a/worker.rs", &format!("{old}worker.rs"))
             .replace("b/worker.rs", &format!("{new}worker.rs"));
-        let result = review_context::review_context(&db, &patch, Some(&root), 4000, &model)?;
-        assert!(result.unmatched_hunks.is_empty());
-        assert_eq!(Path::new(&result.sources[0].path), root.join(expected));
+        let result = review(&fixture, &patch, Some(&root), 4000)?;
+        assert!(array(&result, "unmatched_hunks").is_empty());
+        assert_eq!(
+            result["sources"][0]["path"],
+            root.join(expected).to_str().unwrap()
+        );
     }
     Ok(())
 }

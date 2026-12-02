@@ -5,7 +5,7 @@ use crate::{
     store,
 };
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, params};
+use laravel::db::{AnyRow, AnyTransaction, sqlx::AssertSqlSafe};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -68,32 +68,38 @@ struct Candidate {
 /// Resolve only one indexed root, validate new-side content, then select enclosing
 /// declarations, direct-calling tests and lexical mentions. No patch, model
 /// download, working-file mutation or index refresh occurs.
-pub fn review_context(
-    db: &Path,
+pub async fn review_context(
     patch: &str,
     root: Option<&Path>,
     budget: usize,
     model: &SearchModel,
-) -> Result<ReviewResult> {
+) -> laravel::Result<ReviewResult> {
     let hunks = parse(patch)?;
-    let mut db = store::open_read(db)?;
-    let tx = db.transaction()?;
-    let files = {
-        let mut stmt = tx.prepare("SELECT root,path,hash FROM files ORDER BY root,path")?;
-        stmt.query_map([], |r| {
+    let model_name = model.name();
+    let table = store::passage_table(model_name)?;
+    let mut tx = evidence::snapshot().await?;
+    let files = tx
+        .query("SELECT root,path,hash FROM files WHERE model=$1 ORDER BY root,path")
+        .bind(model_name)
+        .select()
+        .await?
+        .into_iter()
+        .map(|r| {
             Ok(File {
-                root: r.get(0)?,
-                path: r.get(1)?,
-                hash: r.get(2)?,
+                root: r.try_get("root")?,
+                path: r.try_get("path")?,
+                hash: r.try_get("hash")?,
             })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let registered = {
-        let mut stmt = tx.prepare("SELECT path FROM roots ORDER BY path")?;
-        stmt.query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<BTreeSet<_>>>()?
-    };
+        })
+        .collect::<laravel::Result<Vec<_>>>()?;
+    let registered = tx
+        .query("SELECT path FROM roots WHERE model=$1 ORDER BY path")
+        .bind(model_name)
+        .select()
+        .await?
+        .into_iter()
+        .map(|r| Ok(r.try_get::<String>("path")?))
+        .collect::<laravel::Result<BTreeSet<_>>>()?;
     let requested = root
         .map(|p| {
             fs::canonicalize(p).or_else(|_| {
@@ -107,7 +113,7 @@ pub fn review_context(
         .transpose()
         .context("resolving review root")?;
     if let Some(root) = &requested {
-        ensure!(
+        crate::require!(
             registered.contains(&root.to_string_lossy().to_string()),
             "review root is not registered in this index: {}",
             root.display()
@@ -220,7 +226,7 @@ pub fn review_context(
             continue;
         }
         let file = &files[found[0]];
-        let passages = file_passages(&tx, file)?;
+        let passages = file_passages(&mut tx, table, file).await?;
         if !valid_new_side(file, hunk, &passages) {
             unmatched.push(reject("index/diff mismatch: new-side added or context lines do not match verified indexed content; refresh the index for this diff"));
             continue;
@@ -262,14 +268,14 @@ pub fn review_context(
             ));
         }
         if let Some((first, _)) = passages.first() {
-            let outline = evidence::outline_in(&tx, first)?;
+            let outline = evidence::outline_in(&mut tx, model_name, first).await?;
             for declaration in outline.declarations {
                 if !changed_declarations
                     .contains(&(declaration.symbol.clone(), declaration.declaration_line))
                 {
                     continue;
                 }
-                if let Some(e) = by_handle(&tx, &declaration.handle)? {
+                if let Some(e) = by_handle(&mut tx, table, &declaration.handle).await? {
                     add(
                         &mut candidates,
                         &mut selected,
@@ -278,7 +284,7 @@ pub fn review_context(
                     );
                 }
                 for test in declaration.tests {
-                    if let Some(e) = by_handle(&tx, &test.handle)? {
+                    if let Some(e) = by_handle(&mut tx, table, &test.handle).await? {
                         add(
                             &mut candidates,
                             &mut selected,
@@ -298,10 +304,14 @@ pub fn review_context(
         if symbol.is_empty() {
             continue;
         }
-        let mut stmt = tx.prepare("SELECT id,root,path,symbol,kind,start_line,end_line,text,declaration_line FROM passages WHERE root=?1 AND instr(text,?2)>0 ORDER BY path,start_line,end_line,id")?;
-        let mentions = stmt
-            .query_map(params![root, symbol], passage_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = tx.query(AssertSqlSafe(format!(
+            "SELECT id,root,path,symbol,kind,start_line,end_line,text,declaration_line FROM {table} WHERE root=$1 AND strpos(text,$2)>0 ORDER BY path,start_line,end_line,id"
+        )))
+            .bind(root).bind(symbol).select().await?;
+        let mentions = rows
+            .iter()
+            .map(passage_row)
+            .collect::<laravel::Result<Vec<_>>>()?;
         for (e, line) in mentions {
             if e.path == *path && e.symbol == *symbol && line == *declaration {
                 continue;
@@ -354,7 +364,7 @@ pub fn review_context(
     }
     let used_tokens = model.tokens(&context)?;
     let omitted_sources = total - sources.len();
-    tx.commit()?;
+    tx.commit().await?;
     Ok(ReviewResult {
         context,
         sources,
@@ -395,35 +405,44 @@ fn add(
     }
 }
 
-fn passage_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Evidence, usize)> {
-    let id = r.get(0)?;
-    let path: String = r.get(2)?;
-    let start_line = r.get(5)?;
-    let end_line = r.get(6)?;
-    let text: String = r.get(7)?;
+fn passage_row(r: &AnyRow) -> laravel::Result<(Evidence, usize)> {
+    let id = r.try_get("id")?;
+    let path: String = r.try_get("path")?;
+    let start_line = r.try_get::<i64>("start_line")? as usize;
+    let end_line = r.try_get::<i64>("end_line")? as usize;
+    let text: String = r.try_get("text")?;
     Ok((
         Evidence {
             handle: evidence::handle(id, &path, start_line, end_line, &text),
-            root: r.get(1)?,
+            root: r.try_get("root")?,
             path,
-            symbol: r.get(3)?,
-            kind: r.get(4)?,
+            symbol: r.try_get("symbol")?,
+            kind: r.try_get("kind")?,
             start_line,
             end_line,
             text,
         },
-        r.get(8)?,
+        r.try_get::<i64>("declaration_line")? as usize,
     ))
 }
 
-fn file_passages(db: &Connection, f: &File) -> Result<Vec<(Evidence, usize)>> {
-    let mut stmt = db.prepare("SELECT id,root,path,symbol,kind,start_line,end_line,text,declaration_line FROM passages WHERE root=?1 AND path=?2 ORDER BY start_line,end_line,id")?;
-    Ok(stmt
-        .query_map(params![f.root, f.path], passage_row)?
-        .collect::<rusqlite::Result<_>>()?)
+async fn file_passages(
+    tx: &mut AnyTransaction<'_>,
+    table: &str,
+    f: &File,
+) -> laravel::Result<Vec<(Evidence, usize)>> {
+    let rows = tx.query(AssertSqlSafe(format!(
+        "SELECT id,root,path,symbol,kind,start_line,end_line,text,declaration_line FROM {table} WHERE root=$1 AND path=$2 ORDER BY start_line,end_line,id"
+    )))
+        .bind(&f.root).bind(&f.path).select().await?;
+    rows.iter().map(passage_row).collect()
 }
 
-fn by_handle(db: &Connection, handle: &str) -> Result<Option<Evidence>> {
+async fn by_handle(
+    tx: &mut AnyTransaction<'_>,
+    table: &str,
+    handle: &str,
+) -> laravel::Result<Option<Evidence>> {
     let Some(id) = handle
         .split('-')
         .nth(1)
@@ -431,11 +450,13 @@ fn by_handle(db: &Connection, handle: &str) -> Result<Option<Evidence>> {
     else {
         return Ok(None);
     };
-    let mut stmt = db.prepare("SELECT id,root,path,symbol,kind,start_line,end_line,text,declaration_line FROM passages WHERE id=?1")?;
-    let mut rows = stmt.query([id])?;
-    if let Some(row) = rows.next()? {
-        let (e, _) = passage_row(row)?;
-        ensure!(
+    let row = tx.query(AssertSqlSafe(format!(
+        "SELECT id,root,path,symbol,kind,start_line,end_line,text,declaration_line FROM {table} WHERE id=$1"
+    )))
+        .bind(id).select_one().await?;
+    if let Some(row) = row {
+        let (e, _) = passage_row(&row)?;
+        crate::require!(
             e.handle == handle,
             "review citation changed within snapshot"
         );
@@ -699,8 +720,18 @@ mod tests {
         assert!(hunks[1].deleted);
         assert_eq!(
             header_path("\"b/na\\303\\257ve name.rs\"").unwrap(),
-            "naïve name.rs"
+            "b/naïve name.rs"
         );
+        let quoted = parse(
+            r#"--- "a/ancien nom.rs"
++++ "b/na\303\257ve name.rs"
+@@ -1 +1 @@
+-old
++new
+"#,
+        )
+        .unwrap();
+        assert_eq!(quoted[0].path, "naïve name.rs");
     }
     #[test]
     fn rejects_malformed_and_combined_hunks() {

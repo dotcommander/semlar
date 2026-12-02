@@ -1,23 +1,26 @@
-//! Transactional passage storage shared by the library and CLI.
-use anyhow::{Context, Result, ensure};
-use ignore::WalkBuilder;
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+//! Atomic PostgreSQL index generations. Search synchronization joins the refresh transaction.
+use crate::{
+    CODE_MODEL, MODEL, SearchModel,
+    models::{
+        BasePassage, CallRelationship, CodePassage, IndexMetadata, RetiredCitation, SourceFile,
+        SourceRoot,
+    },
+    passages,
 };
+use anyhow::Context;
+use ignore::WalkBuilder;
+use laravel::Result;
+use laravel::db::{AnyQuery, sqlx::AssertSqlSafe};
+use laravel::model::row;
+use laravel::{db, search};
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
-use crate::{SearchModel, passages};
-
-/// Bump when passage extraction or embedding framing changes.
 pub const CHUNK_VERSION: &str = "passages-v2";
-const SCHEMA_VERSION: &str = "2";
-/// Maximum metadata-only historical citations retained across all roots.
 pub const HISTORY_LIMIT: usize = 10_000;
 
 #[derive(Debug, Default, Serialize)]
@@ -35,142 +38,184 @@ pub struct RefreshStats {
     pub model_identity: String,
 }
 
-/// Open an existing index without creating files or modifying its schema.
-/// Callers that issue several queries should start a read transaction so all
-/// rankings and metadata belong to the same committed generation.
-pub fn open_read(path: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("opening index {}", path.display()))?;
-    db.busy_timeout(Duration::from_secs(30))?;
-    ensure!(
-        metadata(&db, "schema_version")?.as_deref() == Some(SCHEMA_VERSION),
-        "index needs a schema refresh; run sem index --db PATH with no roots to refresh every registered root"
-    );
-    Ok(db)
+/// Fields that must agree before a refreshed passage can retain its citation.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct PassageIdentity {
+    content_hash: String,
+    symbol: String,
+    kind: String,
+    signature: String,
+    start_line: i64,
+    end_line: i64,
+    declaration_line: i64,
 }
 
-pub fn metadata(db: &Connection, key: &str) -> Result<Option<String>> {
-    Ok(db
-        .query_row("SELECT value FROM meta WHERE key=?1", [key], |row| {
-            row.get(0)
-        })
-        .optional()?)
+#[derive(laravel::db::FromRow)]
+struct StoredPassage {
+    id: i64,
+    path: String,
+    root: String,
+    symbol: String,
+    kind: String,
+    start_line: i64,
+    end_line: i64,
+    text: String,
+    content_hash: String,
+    signature: String,
+    declaration_line: i64,
 }
 
-/// Split identifiers into searchable lowercase words.
+impl StoredPassage {
+    fn identity(&self) -> PassageIdentity {
+        PassageIdentity {
+            content_hash: self.content_hash.clone(),
+            symbol: self.symbol.clone(),
+            kind: self.kind.clone(),
+            signature: self.signature.clone(),
+            start_line: self.start_line,
+            end_line: self.end_line,
+            declaration_line: self.declaration_line,
+        }
+    }
+}
+
+async fn stored_passages(table: &str, path: &str) -> Result<Vec<StoredPassage>> {
+    query(format!("SELECT id,path,root,symbol,kind,start_line,end_line,text,content_hash,signature,declaration_line FROM {table} WHERE path=$1 ORDER BY id"))?
+        .bind(path).select_as::<StoredPassage>().await
+}
+
+pub fn passage_table(model: &str) -> Result<&'static str> {
+    match model {
+        MODEL => Ok("base_passages"),
+        CODE_MODEL => Ok("code_passages"),
+        _ => crate::fail!("unsupported search model {model:?}"),
+    }
+}
+
+/// SQL may contain only framework-owned identifiers. Bind all external values.
+fn query(sql: String) -> Result<AnyQuery<'static>> {
+    Ok(db::default_connection()?.query(AssertSqlSafe(sql)))
+}
+
+pub async fn metadata(model: &str, key: &str) -> Result<Option<String>> {
+    Ok(IndexMetadata::query()
+        .filter(IndexMetadata::model.eq(model))
+        .filter(IndexMetadata::key.eq(key))
+        .value(IndexMetadata::value)
+        .await?)
+}
+
 pub fn identifier_words(text: &str) -> String {
     passages::identifier_words(text)
 }
 
-/// Canonical little-endian f32 storage, independent of host byte order.
-pub fn decode_vector(bytes: &[u8]) -> Result<Vec<f32>> {
-    ensure!(
-        !bytes.is_empty() && bytes.len().is_multiple_of(4),
-        "invalid stored vector length"
-    );
-    let vector: Vec<_> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
-    ensure!(
-        vector.iter().all(|v| v.is_finite()),
-        "non-finite stored vector"
-    );
-    Ok(vector)
-}
-
-fn encode_vector(vector: &[f32]) -> Result<Vec<u8>> {
-    ensure!(
-        !vector.is_empty() && vector.iter().all(|v| v.is_finite()),
-        "embedding must contain finite components"
-    );
-    Ok(vector.iter().flat_map(|v| v.to_le_bytes()).collect())
-}
-
-/// Refresh selected roots as one atomic generation. An empty root list refreshes
-/// every registered root. Any traversal, read, extraction or inference failure
-/// rolls back the complete generation, including deletion and cache writes.
-pub fn refresh(path: &Path, roots: &[PathBuf], model: &SearchModel) -> Result<RefreshStats> {
-    let requested: BTreeSet<_> = roots
+/// Empty roots refresh every root registered for this model. A model advisory
+/// lock serializes refreshes before reading the committed generation.
+pub async fn refresh(roots: &[PathBuf], model: &SearchModel) -> Result<RefreshStats> {
+    let requested = roots
         .iter()
         .map(|root| canonical_root(root))
-        .collect::<Result<_>>()?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let mut db =
-        Connection::open(path).with_context(|| format!("opening index {}", path.display()))?;
-    db.busy_timeout(Duration::from_secs(30))?;
-    db.pragma_update(None, "journal_mode", "WAL")?;
-    db.pragma_update(None, "foreign_keys", true)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    initialize(&tx)?;
-    let registered: BTreeSet<String> = {
-        let mut statement = tx.prepare("SELECT path FROM roots ORDER BY path")?;
-        statement
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?
-    };
+        .collect::<anyhow::Result<BTreeSet<_>>>()?;
+    let name = model.name();
+    let table = passage_table(name)?;
+    let result = search::without_syncing(async || {
+        db::transaction(async |_| {
+            // Lock acquisition precedes all generation reads. READ COMMITTED
+            // then observes the latest committed index after a competing writer.
+            db::query!("SELECT pg_advisory_xact_lock(hashtextextended({name}, 7319))")
+                .select()
+                .await?;
+            refresh_in(&requested, model, name, table).await
+        })
+        .await
+    })
+    .await?;
+    Ok(result)
+}
+
+async fn refresh_in(
+    requested: &BTreeSet<String>,
+    model: &SearchModel,
+    name: &str,
+    table: &str,
+) -> Result<RefreshStats> {
+    let registered: BTreeSet<String> = SourceRoot::query()
+        .filter(SourceRoot::model.eq(name))
+        .order_by(SourceRoot::path)
+        .pluck(SourceRoot::path)
+        .await?
+        .into_iter()
+        .collect();
     let selected = if requested.is_empty() {
         registered.clone()
     } else {
-        requested
+        requested.clone()
     };
-    ensure!(
+    require!(
         !selected.is_empty(),
         "provide at least one directory for a new index"
     );
-    let changed_model = metadata(&tx, "model_identity")?.as_deref() != Some(model.identity());
-    let changed_chunks = metadata(&tx, "chunk_version")?.as_deref() != Some(CHUNK_VERSION);
-    ensure!(
-        !(changed_model || changed_chunks) || registered.is_subset(&selected),
+    let rebuild = metadata(name, "model_identity").await?.as_deref() != Some(model.identity())
+        || metadata(name, "chunk_version").await?.as_deref() != Some(CHUNK_VERSION);
+    require!(
+        !rebuild || registered.is_subset(&selected),
         "model or passage version changed; refresh every registered root together"
     );
-    let all_roots: BTreeSet<_> = registered.union(&selected).cloned().collect();
-    reject_overlapping_roots(&all_roots)?;
+    reject_overlapping_roots(&registered.union(&selected).cloned().collect())?;
     let mut stats = RefreshStats {
         roots: selected.len(),
         model_identity: model.identity().to_owned(),
-        ..RefreshStats::default()
+        ..Default::default()
     };
-    for root in &selected {
-        // Registered directories can disappear between refreshes. Treat that as
-        // a failed refresh, preventing accidental removal of a temporarily
-        // unavailable volume's indexed content.
-        ensure!(
-            Path::new(root).is_dir(),
+    for root in selected {
+        require!(
+            Path::new(&root).is_dir(),
             "indexed root is unavailable: {root}"
         );
-        tx.execute("INSERT OR IGNORE INTO roots(path) VALUES(?1)", [root])?;
-        refresh_root(
-            &tx,
-            root,
-            model,
-            changed_model || changed_chunks,
-            &mut stats,
-        )?;
+        SourceRoot::upsert(
+            [row!(SourceRoot {
+                model: name,
+                path: root.clone()
+            })],
+            [SourceRoot::model, SourceRoot::path],
+            [SourceRoot::path],
+        )
+        .await?;
+        refresh_root(&root, model, name, table, rebuild, &mut stats).await?;
     }
     for (key, value) in [
         ("model_identity", model.identity()),
         ("chunk_version", CHUNK_VERSION),
     ] {
-        tx.execute("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![key, value])?;
+        IndexMetadata::upsert(
+            [row!(IndexMetadata {
+                model: name,
+                key,
+                value
+            })],
+            [IndexMetadata::model, IndexMetadata::key],
+            [IndexMetadata::value],
+        )
+        .await?;
     }
-    stats.total_files = tx.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
-    stats.total_passages = tx.query_row("SELECT count(*) FROM passages", [], |r| r.get(0))?;
-    prune_history(&tx)?;
-    tx.commit()?;
+    stats.total_files = SourceFile::query()
+        .filter(SourceFile::model.eq(name))
+        .count()
+        .await? as usize;
+    stats.total_passages = query(format!("SELECT count(*) FROM {table}"))?
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0) as usize;
+    let limit = HISTORY_LIMIT as i64;
+    db::query!("DELETE FROM passage_history WHERE model={name} AND sequence NOT IN (SELECT sequence FROM passage_history WHERE model={name} ORDER BY sequence DESC LIMIT {limit})").delete().await?;
     Ok(stats)
 }
 
-fn canonical_root(root: &Path) -> Result<String> {
+fn canonical_root(root: &Path) -> anyhow::Result<String> {
     let path = root
         .canonicalize()
         .with_context(|| format!("resolving root {}", root.display()))?;
-    ensure!(
+    anyhow::ensure!(
         path.is_dir(),
         "root must be a directory: {}",
         path.display()
@@ -184,7 +229,7 @@ fn reject_overlapping_roots(roots: &BTreeSet<String>) -> Result<()> {
     let ordered: Vec<_> = roots.iter().collect();
     for (i, a) in ordered.iter().enumerate() {
         for b in &ordered[i + 1..] {
-            ensure!(
+            require!(
                 !Path::new(b).starts_with(a),
                 "overlapping index roots: {a} and {b}; use their common root"
             );
@@ -193,78 +238,11 @@ fn reject_overlapping_roots(roots: &BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
-fn initialize(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
-    if let Some(version) = metadata(tx, "schema_version")? {
-        ensure!(
-            version == SCHEMA_VERSION || version == "1",
-            "unsupported index schema {version}"
-        );
-    }
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS roots(path TEXT PRIMARY KEY);
-         CREATE TABLE IF NOT EXISTS files(
-            path TEXT PRIMARY KEY, root TEXT NOT NULL REFERENCES roots(path), hash TEXT NOT NULL);
-         CREATE INDEX IF NOT EXISTS files_root ON files(root);
-         CREATE TABLE IF NOT EXISTS embeddings(cache_key TEXT PRIMARY KEY,vector BLOB NOT NULL);
-         CREATE TABLE IF NOT EXISTS passages(
-            id INTEGER PRIMARY KEY, path TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
-            root TEXT NOT NULL, symbol TEXT NOT NULL,kind TEXT NOT NULL,
-            start_line INTEGER NOT NULL,end_line INTEGER NOT NULL,text TEXT NOT NULL,
-            content_hash TEXT NOT NULL,vector BLOB NOT NULL,
-            signature TEXT NOT NULL DEFAULT '', identifiers TEXT NOT NULL DEFAULT '',
-            declaration_line INTEGER NOT NULL DEFAULT 0);
-         CREATE INDEX IF NOT EXISTS passages_path ON passages(path);
-         CREATE INDEX IF NOT EXISTS passages_symbol ON passages(symbol,root);",
-    )?;
-    let upgrading = metadata(tx, "schema_version")?.as_deref() == Some("1");
-    if upgrading {
-        tx.execute_batch(
-            "ALTER TABLE passages ADD COLUMN signature TEXT NOT NULL DEFAULT '';
-             ALTER TABLE passages ADD COLUMN identifiers TEXT NOT NULL DEFAULT '';
-             ALTER TABLE passages ADD COLUMN declaration_line INTEGER NOT NULL DEFAULT 0;
-             DROP TRIGGER IF EXISTS passages_insert;
-             DROP TRIGGER IF EXISTS passages_delete;
-             DROP TABLE passage_fts;",
-        )?;
-    }
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS passage_calls(
-            passage_id INTEGER NOT NULL REFERENCES passages(id) ON DELETE CASCADE,
-            root TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(passage_id,name));
-         CREATE INDEX IF NOT EXISTS passage_calls_name ON passage_calls(root,name);
-         CREATE VIRTUAL TABLE IF NOT EXISTS passage_fts USING fts5(
-            path,symbol,text,identifiers,signature,content='passages',content_rowid='id', tokenize='unicode61');
-         CREATE TRIGGER IF NOT EXISTS passages_insert AFTER INSERT ON passages BEGIN
-            INSERT INTO passage_fts(rowid,path,symbol,text,identifiers,signature)
-            VALUES(new.id,new.path,new.symbol,new.text,new.identifiers,new.signature);
-         END;
-         CREATE TRIGGER IF NOT EXISTS passages_delete AFTER DELETE ON passages BEGIN
-            INSERT INTO passage_fts(passage_fts,rowid,path,symbol,text,identifiers,signature)
-            VALUES('delete',old.id,old.path,old.symbol,old.text,old.identifiers,old.signature);
-         END;"
-    )?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS passage_history(
-            sequence INTEGER PRIMARY KEY AUTOINCREMENT, handle TEXT NOT NULL UNIQUE,
-            root TEXT NOT NULL,path TEXT NOT NULL,symbol TEXT NOT NULL,kind TEXT NOT NULL,
-            signature_hash TEXT NOT NULL,start_line INTEGER NOT NULL,end_line INTEGER NOT NULL,
-            declaration_line INTEGER NOT NULL,content_hash TEXT NOT NULL,normalized_hash TEXT NOT NULL);"
-    )?;
-    if upgrading {
-        tx.execute("INSERT INTO passage_fts(passage_fts) VALUES('rebuild')", [])?;
-    }
-    tx.execute(
-        "INSERT INTO meta(key,value) VALUES('schema_version',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [SCHEMA_VERSION],
-    )?;
-    Ok(())
-}
-
-fn refresh_root(
-    tx: &Transaction<'_>,
+async fn refresh_root(
     root: &str,
     model: &SearchModel,
+    name: &str,
+    table: &str,
     rebuild: bool,
     stats: &mut RefreshStats,
 ) -> Result<()> {
@@ -306,151 +284,221 @@ fn refresh_root(
         let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
         seen.insert(path.to_owned());
         stats.files += 1;
-        let previous: Option<String> = tx
-            .query_row("SELECT hash FROM files WHERE path=?1", [path], |r| r.get(0))
-            .optional()?;
+        let previous = SourceFile::query()
+            .filter(SourceFile::model.eq(name))
+            .filter(SourceFile::path.eq(path))
+            .value(SourceFile::hash)
+            .await?;
         if !rebuild && previous.as_deref() == Some(&hash) {
             stats.unchanged_files += 1;
-            let count: usize =
-                tx.query_row("SELECT count(*) FROM passages WHERE path=?1", [path], |r| {
-                    r.get(0)
-                })?;
+            let count = query(format!("SELECT count(*) FROM {table} WHERE path=$1"))?
+                .bind(path)
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0) as usize;
             stats.passages += count;
             stats.reused_embeddings += count;
             continue;
         }
         let extracted = passages::extract(entry.path(), &text, &|text| model.tokens(text))
             .with_context(|| format!("extracting passages from {path}"))?;
-        tx.execute("INSERT INTO files(path,root,hash) VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET root=excluded.root,hash=excluded.hash",
-            params![path, root, hash])?;
-        remember_passages(tx, path)?;
-        tx.execute("DELETE FROM passages WHERE path=?1", [path])?;
+        SourceFile::upsert(
+            [row!(SourceFile {
+                model: name,
+                path,
+                root,
+                hash
+            })],
+            [SourceFile::model, SourceFile::path],
+            [SourceFile::root, SourceFile::hash],
+        )
+        .await?;
+        let old = stored_passages(table, path).await?;
+        let mut available: BTreeMap<PassageIdentity, VecDeque<i64>> = BTreeMap::new();
+        if !rebuild {
+            for stored in &old {
+                available
+                    .entry(stored.identity())
+                    .or_default()
+                    .push_back(stored.id);
+            }
+        }
+        // Re-extraction can change call ownership even when a declaration's
+        // excerpt stays identical. Replace edges for every passage in the file.
+        let old_ids: Vec<_> = old.iter().map(|stored| stored.id).collect();
+        if !old_ids.is_empty() {
+            CallRelationship::query()
+                .filter(CallRelationship::model.eq(name))
+                .filter(CallRelationship::passage_id.is_in(old_ids))
+                .delete()
+                .await?;
+        }
+        let mut retained = BTreeSet::new();
+        let mut pending = Vec::new();
         stats.changed_files += 1;
         for passage in extracted {
             let content_hash = blake3::hash(passage.text.as_bytes()).to_hex().to_string();
-            let mut key = blake3::Hasher::new();
-            for part in [model.identity(), CHUNK_VERSION, &content_hash] {
-                key.update(&(part.len() as u64).to_le_bytes());
-                key.update(part.as_bytes());
-            }
-            let cache_key = key.finalize().to_hex().to_string();
-            let cached: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT vector FROM embeddings WHERE cache_key=?1",
-                    [&cache_key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let vector = match cached {
-                Some(vector) => {
-                    stats.reused_embeddings += 1;
-                    vector
-                }
-                None => {
-                    let values = model
-                        .embed(&passage.text)
-                        .with_context(|| format!("embedding {path}:{}", passage.start_line))?;
-                    let vector = encode_vector(&values)?;
-                    tx.execute(
-                        "INSERT INTO embeddings(cache_key,vector) VALUES(?1,?2)",
-                        params![cache_key, vector],
-                    )?;
-                    stats.new_embeddings += 1;
-                    vector
-                }
+            let start = passage.start_line as i64;
+            let end = passage.end_line as i64;
+            let declaration = passage.declaration_line as i64;
+            let identity = PassageIdentity {
+                content_hash: content_hash.clone(),
+                symbol: passage.symbol.clone(),
+                kind: passage.kind.clone(),
+                signature: passage.signature.clone(),
+                start_line: start,
+                end_line: end,
+                declaration_line: declaration,
             };
-            let identifiers = identifier_words(&format!(
-                "{} {} {}",
-                path, passage.symbol, passage.signature
-            ));
-            tx.execute("INSERT INTO passages(path,root,symbol,kind,start_line,end_line,text,content_hash,vector,signature,identifiers,declaration_line)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![path, root, passage.symbol, passage.kind,
-                passage.start_line, passage.end_line, passage.text, content_hash, vector,
-                passage.signature, identifiers, passage.declaration_line])?;
-            let id = tx.last_insert_rowid();
-            for name in passage.calls {
-                tx.execute(
-                    "INSERT OR IGNORE INTO passage_calls(passage_id,root,name) VALUES(?1,?2,?3)",
-                    params![id, root, name],
-                )?;
+            let existing = available.get_mut(&identity).and_then(VecDeque::pop_front);
+            let cache_key = cache_key(model.identity(), &content_hash);
+            let id = if let Some(id) = existing {
+                stats.reused_embeddings += 1;
+                id
+            } else {
+                let identifiers = identifier_words(&format!(
+                    "{} {} {}",
+                    path, passage.symbol, passage.signature
+                ));
+                let embedding = db::query!(
+                    "SELECT embedding FROM embeddings WHERE model={name} AND cache_key={cache_key}"
+                )
+                .scalar::<laravel::db::Vector>()
+                .await?;
+                let id = query(format!("INSERT INTO {table}(path,root,symbol,kind,start_line,end_line,text,content_hash,signature,identifiers,declaration_line,embedding) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id"))?
+                    .bind(path).bind(root).bind(&passage.symbol).bind(&passage.kind).bind(start).bind(end).bind(&passage.text).bind(&content_hash).bind(&passage.signature).bind(identifiers).bind(declaration).bind(embedding.clone()).insert_returning_id().await?.context("missing inserted passage ID")?;
+                if embedding.is_some() {
+                    stats.reused_embeddings += 1;
+                } else {
+                    pending.push((id, cache_key));
+                }
+                id
+            };
+            retained.insert(id);
+            for call in passage.calls {
+                CallRelationship::upsert(
+                    [row!(CallRelationship {
+                        model: name,
+                        passage_id: id,
+                        root,
+                        name: call
+                    })],
+                    (
+                        CallRelationship::model,
+                        CallRelationship::passage_id,
+                        CallRelationship::name,
+                    ),
+                    [CallRelationship::root],
+                )
+                .await?;
             }
             stats.passages += 1;
         }
+        for row in old {
+            if !retained.contains(&row.id) {
+                retire(name, table, &row).await?;
+            }
+        }
+        // Explicit sync stays inside both without_syncing and the transaction.
+        // Search's database engine stores every generated vector before commit.
+        for batch in pending.chunks(100) {
+            let ids: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
+            if name == MODEL {
+                search::sync(BasePassage::query().filter(BasePassage::id.is_in(ids))).await?;
+            } else {
+                search::sync(CodePassage::query().filter(CodePassage::id.is_in(ids))).await?;
+            }
+            // Preserve first-writer order for duplicate cache keys. Copy the
+            // vectors inside PostgreSQL, in the transaction that synchronized them.
+            query(format!(
+                "INSERT INTO embeddings(model,cache_key,embedding)
+                 SELECT $1, batch.item->>1, p.embedding
+                 FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS batch(item,position)
+                 JOIN {table} p ON p.id=(batch.item->>0)::bigint
+                 ORDER BY batch.position
+                 ON CONFLICT (model,cache_key) DO NOTHING"
+            ))?
+            .bind(name)
+            .bind(serde_json::to_value(batch)?)
+            .insert()
+            .await?;
+            stats.new_embeddings += batch.len();
+        }
     }
-    let old_paths: Vec<String> = {
-        let mut statement = tx.prepare("SELECT path FROM files WHERE root=?1")?;
-        statement
-            .query_map([root], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?
-    };
+    let old_paths = SourceFile::query()
+        .filter(SourceFile::model.eq(name))
+        .filter(SourceFile::root.eq(root))
+        .pluck(SourceFile::path)
+        .await?;
     for path in old_paths {
         if !seen.contains(&path) {
-            remember_passages(tx, &path)?;
-            tx.execute("DELETE FROM files WHERE path=?1", [&path])?;
+            let rows = stored_passages(table, &path).await?;
+            for row in rows {
+                retire(name, table, &row).await?;
+            }
+            SourceFile::query()
+                .filter(SourceFile::model.eq(name))
+                .filter(SourceFile::path.eq(path))
+                .delete()
+                .await?;
             stats.deleted_files += 1;
         }
     }
     Ok(())
 }
 
-fn prune_history(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute(
-        "DELETE FROM passage_history WHERE sequence NOT IN
-         (SELECT sequence FROM passage_history ORDER BY sequence DESC LIMIT ?1)",
-        [HISTORY_LIMIT],
-    )?;
-    Ok(())
-}
-
-/// Snapshot citation metadata before replacing passages. History shares the
-/// refresh transaction and deliberately stores neither excerpts nor vectors.
-fn remember_passages(tx: &Transaction<'_>, path: &str) -> Result<()> {
-    let mut statement = tx.prepare(
-        "SELECT id,root,path,symbol,kind,signature,start_line,end_line,declaration_line,text
-         FROM passages WHERE path=?1 ORDER BY id",
-    )?;
-    let rows = statement.query_map([path], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, usize>(6)?,
-            r.get::<_, usize>(7)?,
-            r.get::<_, usize>(8)?,
-            r.get::<_, String>(9)?,
-        ))
-    })?;
-    for row in rows {
-        let (id, root, path, symbol, kind, signature, start, end, declaration, text) = row?;
-        let handle = crate::evidence::handle(id, &path, start, end, &text);
-        let content_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-        let normalized_hash = normalized_fingerprint(&text, &symbol, &kind);
-        let signature_hash = signature_fingerprint(&signature);
-        tx.execute(
-            "INSERT OR IGNORE INTO passage_history(handle,root,path,symbol,kind,signature_hash,
-             start_line,end_line,declaration_line,content_hash,normalized_hash)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![
-                handle,
-                root,
-                path,
-                symbol,
-                kind,
-                signature_hash,
-                start,
-                end,
-                declaration,
-                content_hash,
-                normalized_hash
-            ],
-        )?;
+fn cache_key(identity: &str, content_hash: &str) -> String {
+    let mut hash = blake3::Hasher::new();
+    for part in [identity, CHUNK_VERSION, content_hash] {
+        hash.update(&(part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
     }
-    Ok(())
+    hash.finalize().to_hex().to_string()
 }
 
+async fn retire(model: &str, table: &str, stored: &StoredPassage) -> Result<()> {
+    let id = stored.id;
+    let path = &stored.path;
+    let root = &stored.root;
+    let symbol = &stored.symbol;
+    let kind = &stored.kind;
+    let signature = signature_fingerprint(&stored.signature);
+    let content = &stored.content_hash;
+    let normalized = normalized_fingerprint(&stored.text, symbol, kind);
+    let start = stored.start_line;
+    let end = stored.end_line;
+    let declaration = stored.declaration_line;
+    let handle = crate::evidence::handle(id, path, start as usize, end as usize, &stored.text);
+    RetiredCitation::upsert(
+        [row!(RetiredCitation {
+            model,
+            handle,
+            root,
+            path,
+            symbol,
+            kind,
+            signature_hash: signature,
+            start_line: start,
+            end_line: end,
+            declaration_line: declaration,
+            content_hash: content,
+            normalized_hash: normalized
+        })],
+        [RetiredCitation::model, RetiredCitation::handle],
+        [RetiredCitation::handle],
+    )
+    .await?;
+    CallRelationship::query()
+        .filter(CallRelationship::model.eq(model))
+        .filter(CallRelationship::passage_id.eq(id))
+        .delete()
+        .await?;
+    query(format!("DELETE FROM {table} WHERE id=$1"))?
+        .bind(id)
+        .delete()
+        .await?;
+    Ok(())
+}
 pub(crate) fn signature_fingerprint(signature: &str) -> String {
     if signature.is_empty() {
         String::new()
@@ -493,167 +541,4 @@ pub(crate) fn normalized_fingerprint(text: &str, symbol: &str, kind: &str) -> St
         flush(&mut token, &mut normalized);
     }
     blake3::hash(normalized.as_bytes()).to_hex().to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn history_retention_evicts_oldest_and_is_transactional() {
-        let mut db = Connection::open_in_memory().unwrap();
-        let tx = db.transaction().unwrap();
-        initialize(&tx).unwrap();
-        tx.execute(
-            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
-             INSERT INTO passage_history(handle,root,path,symbol,kind,signature_hash,
-             start_line,end_line,declaration_line,content_hash,normalized_hash)
-             SELECT printf('handle-%d',x),'/a','/a/file.rs','work','code','',1,1,1,'','' FROM n",
-            [HISTORY_LIMIT + 1],
-        )
-        .unwrap();
-        tx.commit().unwrap();
-        {
-            let tx = db.transaction().unwrap();
-            prune_history(&tx).unwrap();
-            assert_eq!(
-                tx.query_row("SELECT count(*) FROM passage_history", [], |r| r
-                    .get::<_, usize>(0))
-                    .unwrap(),
-                HISTORY_LIMIT
-            );
-            assert_eq!(
-                tx.query_row("SELECT min(sequence) FROM passage_history", [], |r| r
-                    .get::<_, usize>(0))
-                    .unwrap(),
-                2
-            );
-        }
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM passage_history", [], |r| r
-                .get::<_, usize>(0))
-                .unwrap(),
-            HISTORY_LIMIT + 1
-        );
-    }
-
-    #[test]
-    fn history_is_metadata_only_and_rolls_back_with_retirement() {
-        let mut db = Connection::open_in_memory().unwrap();
-        let tx = db.transaction().unwrap();
-        initialize(&tx).unwrap();
-        tx.execute("INSERT INTO roots VALUES('/project')", [])
-            .unwrap();
-        tx.execute(
-            "INSERT INTO files VALUES('/project/work.rs','/project','old')",
-            [],
-        )
-        .unwrap();
-        let source = "fn work() { secret_body(); }";
-        tx.execute("INSERT INTO passages(path,root,symbol,kind,start_line,end_line,text,content_hash,vector,signature)
-            VALUES('/project/work.rs','/project','work','code',1,1,?1,'old',X'0000803f','fn work()')", [source]).unwrap();
-        tx.commit().unwrap();
-        {
-            let tx = db.transaction().unwrap();
-            remember_passages(&tx, "/project/work.rs").unwrap();
-            assert_eq!(
-                tx.query_row("SELECT count(*) FROM passage_history", [], |r| r
-                    .get::<_, usize>(0))
-                    .unwrap(),
-                1
-            );
-            // A failed refresh must not publish tombstones either.
-        }
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM passage_history", [], |r| r
-                .get::<_, usize>(0))
-                .unwrap(),
-            0
-        );
-        let tx = db.transaction().unwrap();
-        remember_passages(&tx, "/project/work.rs").unwrap();
-        remember_passages(&tx, "/project/work.rs").unwrap();
-        let (handle, hash, normalized, signature): (String, String, String, String) = tx
-            .query_row(
-                "SELECT handle,content_hash,normalized_hash,signature_hash FROM passage_history",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!(
-            handle,
-            crate::evidence::handle(1, "/project/work.rs", 1, 1, source)
-        );
-        assert_eq!(hash, blake3::hash(source.as_bytes()).to_hex().to_string());
-        assert_eq!(signature, signature_fingerprint("fn work()"));
-        assert_eq!(
-            normalized,
-            normalized_fingerprint("fn renamed() { secret_body(); }", "renamed", "code")
-        );
-        assert_eq!(
-            tx.query_row("SELECT count(*) FROM passage_history", [], |r| r
-                .get::<_, usize>(0))
-                .unwrap(),
-            1
-        );
-        tx.commit().unwrap();
-    }
-
-    #[test]
-    fn failed_generation_preserves_passages_and_fts() {
-        let mut db = Connection::open_in_memory().unwrap();
-        db.pragma_update(None, "foreign_keys", true).unwrap();
-        let tx = db.transaction().unwrap();
-        initialize(&tx).unwrap();
-        tx.execute("INSERT INTO roots VALUES('/project')", [])
-            .unwrap();
-        tx.execute(
-            "INSERT INTO files VALUES('/project/work.rs','/project','old')",
-            [],
-        )
-        .unwrap();
-        tx.execute("INSERT INTO passages(path,root,symbol,kind,start_line,end_line,text,content_hash,vector)
-            VALUES('/project/work.rs','/project','resume','code',1,2,'recover durable task','old',X'0000803f')", []).unwrap();
-        tx.commit().unwrap();
-        {
-            let tx = db.transaction().unwrap();
-            tx.execute("DELETE FROM files", []).unwrap();
-            assert_eq!(
-                tx.query_row(
-                    "SELECT count(*) FROM passage_fts WHERE passage_fts MATCH 'durable'",
-                    [],
-                    |r| r.get::<_, usize>(0)
-                )
-                .unwrap(),
-                0
-            );
-            // Dropping the transaction simulates a failure after deletions and
-            // before publishing the replacement generation.
-        }
-        assert_eq!(
-            db.query_row("SELECT text FROM passages", [], |r| r.get::<_, String>(0))
-                .unwrap(),
-            "recover durable task"
-        );
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM passage_fts WHERE passage_fts MATCH 'durable'",
-                [],
-                |r| r.get::<_, usize>(0)
-            )
-            .unwrap(),
-            1
-        );
-    }
-
-    #[test]
-    fn invalid_vectors_are_rejected_before_storage_or_ranking() {
-        assert!(encode_vector(&[f32::NAN]).is_err());
-        assert!(decode_vector(&[0, 1]).is_err());
-        assert!(decode_vector(&f32::INFINITY.to_le_bytes()).is_err());
-        assert_eq!(
-            decode_vector(&encode_vector(&[0.5, -0.25]).unwrap()).unwrap(),
-            vec![0.5, -0.25]
-        );
-    }
 }

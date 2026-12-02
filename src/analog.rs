@@ -3,14 +3,11 @@ use crate::{
     evidence::{self, Evidence, TestReference},
     store,
 };
-use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::Context;
+use laravel::Result;
+use laravel::db::AnyTransaction;
 use serde::Serialize;
-use std::{
-    collections::{BTreeSet, HashMap},
-    fmt,
-    path::Path,
-};
+use std::{collections::BTreeSet, fmt, path::Path};
 
 /// A cited excerpt and the declaration metadata available for that excerpt.
 #[derive(Debug, Serialize)]
@@ -35,37 +32,23 @@ pub struct AnalogResult {
     pub matches: Vec<AnalogMatch>,
 }
 
-struct Candidate {
-    id: i64,
-    path: String,
-    start_line: usize,
-    similarity: f32,
-}
-
-/// Rank positive cosine similarities only within an explicitly selected,
-/// registered, distinct root. Similarity suggests counterparts; it does not
-/// establish behavioral equivalence. All evidence comes from one read snapshot.
-pub fn analog(db: &Path, handle: &str, target_root: &Path, limit: usize) -> Result<AnalogResult> {
-    ensure!(
+/// Retrieve positive stored-vector similarities in one committed database snapshot.
+pub async fn analog(
+    model: &str,
+    handle: &str,
+    target_root: &Path,
+    limit: usize,
+) -> Result<AnalogResult> {
+    crate::require!(
         (1..=100).contains(&limit),
         "analog limit must be between 1 and 100"
     );
-    let mut db = store::open_read(db)?;
-    let tx = db.transaction()?;
-    let (source, _) = evidence::validated(&tx, handle)?;
+    let mut tx = evidence::snapshot().await?;
+    let (source, _) = evidence::validated(&mut tx, model, handle).await?;
     let requested = target_root
         .to_str()
         .context("target root must be valid UTF-8")?;
-    // Exact registered paths work even when the indexed working tree is offline.
-    let registered = |path: &str| -> Result<bool> {
-        Ok(tx
-            .query_row("SELECT path FROM roots WHERE path=?1", [path], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()?
-            .is_some())
-    };
-    let target_root = if registered(requested)? {
+    let target_root = if registered(&mut tx, model, requested).await? {
         requested.to_owned()
     } else {
         let canonical = target_root
@@ -74,124 +57,74 @@ pub fn analog(db: &Path, handle: &str, target_root: &Path, limit: usize) -> Resu
         let canonical = canonical
             .to_str()
             .context("target root must be valid UTF-8")?;
-        ensure!(
-            registered(canonical)?,
+        crate::require!(
+            registered(&mut tx, model, canonical).await?,
             "target root is not registered: {requested}"
         );
         canonical.to_owned()
     };
-    ensure!(
+    crate::require!(
         source.root != target_root,
         "target root must differ from the source root"
     );
-    ensure!(
-        registered(&source.root)?,
+    crate::require!(
+        registered(&mut tx, model, &source.root).await?,
         "source root is no longer registered"
     );
-    let source_vector: Vec<u8> = tx.query_row(
-        "SELECT vector FROM passages WHERE id=?1",
-        [evidence::parse_handle(handle)?],
-        |r| r.get(0),
-    )?;
-    let source_vector = store::decode_vector(&source_vector).context("invalid source vector")?;
-    let source_norm = norm(&source_vector);
-    ensure!(
-        source_norm > 0.0,
-        "source passage has a zero vector; no semantic analogue can be ranked"
+    let id = evidence::parse_handle(handle)?;
+    let source_vector = evidence::rows(
+        &mut tx,
+        model,
+        "SELECT embedding IS NOT NULL AND vector_norm(embedding)>0 FROM {passages} WHERE id=$1",
+        &[id.into()],
+    )
+    .await?;
+    let valid: bool = source_vector
+        .first()
+        .context("source passage is unavailable")?
+        .try_get(0)?;
+    crate::require!(
+        valid,
+        "source passage has a zero or absent vector; no semantic analogue can be ranked"
     );
-    let source = enrich(&tx, source)?;
-    // Keep only the best excerpt per declaration, so long multi-chunk functions
-    // cannot occupy the entire result list. Non-declaration passages remain distinct.
-    let mut best = HashMap::<(String, String, usize), Candidate>::new();
-    {
-        let mut stmt = tx.prepare(
-            "SELECT p.id,p.path,p.symbol,p.start_line,p.declaration_line,p.vector
-             FROM passages p JOIN files f ON f.path=p.path
-             WHERE p.root=?1 ORDER BY p.id",
-        )?;
-        let mut rows = stmt.query([&target_root])?;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let bytes: Vec<u8> = row.get(5)?;
-            let vector = store::decode_vector(&bytes)
-                .with_context(|| format!("invalid vector at passage {id}"))?;
-            ensure!(
-                vector.len() == source_vector.len(),
-                "wrong vector dimension at passage {id}"
-            );
-            let target_norm = norm(&vector);
-            if target_norm == 0.0 {
-                continue;
-            }
-            let similarity = (source_vector
-                .iter()
-                .zip(&vector)
-                .map(|(a, b)| f64::from(*a) * f64::from(*b))
-                .sum::<f64>()
-                / (source_norm * target_norm))
-                .clamp(-1.0, 1.0) as f32;
-            if similarity <= 0.0 {
-                continue;
-            }
-            let path: String = row.get(1)?;
-            let symbol: String = row.get(2)?;
-            let start_line: usize = row.get(3)?;
-            let declaration_line: usize = row.get(4)?;
-            let key = (
-                path.clone(),
-                symbol.clone(),
-                if declaration_line > 0 {
-                    declaration_line
-                } else {
-                    start_line
-                },
-            );
-            // Rows arrive in ID order, so equal scores retain the lower ID.
-            if best
-                .get(&key)
-                .is_some_and(|candidate| candidate.similarity >= similarity)
-            {
-                continue;
-            }
-            best.insert(
-                key,
-                Candidate {
-                    id,
-                    path,
-                    start_line,
-                    similarity,
-                },
-            );
-        }
-    }
-    let mut ranked: Vec<_> = best.into_values().collect();
-    ranked.sort_by(|a, b| {
-        b.similarity
-            .total_cmp(&a.similarity)
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.start_line.cmp(&b.start_line))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    ranked.truncate(limit);
-    let mut matches = Vec::with_capacity(ranked.len());
+    let source = enrich(&mut tx, model, source).await?;
+    // PostgreSQL computes vector distance. Windowing selects one passage per declaration.
+    let ranked = evidence::rows(&mut tx, model,
+        "WITH candidates AS (
+            SELECT p.*,1.0-(p.embedding <=> s.embedding) AS similarity,
+                row_number() OVER (PARTITION BY p.path,p.symbol,CASE WHEN p.declaration_line>0 THEN p.declaration_line ELSE p.start_line END
+                    ORDER BY p.embedding <=> s.embedding,p.start_line,p.id) AS position
+            FROM {passages} p CROSS JOIN {passages} s
+            WHERE s.id=$1 AND p.root=$2 AND p.embedding IS NOT NULL
+                AND vector_norm(p.embedding)>0 AND (p.embedding <=> s.embedding)<1.0
+        ) SELECT id,root,path,symbol,kind,start_line,end_line,text,similarity
+            FROM candidates WHERE position=1 ORDER BY similarity DESC,path,start_line,id LIMIT $3",
+        &[id.into(),target_root.as_str().into(),(limit as i64).into()]).await?;
     let source_words = words(&source.evidence.text);
-    for candidate in ranked {
-        let similarity = candidate.similarity;
-        // Only the final bounded set loads excerpts and computes evidence handles.
-        let target = tx.query_row(
-            "SELECT root,path,symbol,kind,start_line,end_line,text FROM passages WHERE id=?1 AND root=?2",
-            params![candidate.id,target_root], |row| {
-                let path: String = row.get(1)?;
-                let start_line: usize = row.get(4)?;
-                let end_line: usize = row.get(5)?;
-                let text: String = row.get(6)?;
-                Ok(Evidence {
-                    handle: evidence::handle(candidate.id, &path, start_line, end_line, &text),
-                    root: row.get(0)?, path, symbol: row.get(2)?, kind: row.get(3)?,
-                    start_line, end_line, text,
-                })
-            })?;
-        let target = enrich(&tx, target)?;
+    let mut matches = Vec::new();
+    for row in ranked {
+        let id: i64 = row.try_get(0)?;
+        let path: String = row.try_get(2)?;
+        let start_line = evidence::number(&row, 5)?;
+        let end_line = evidence::number(&row, 6)?;
+        let text: String = row.try_get(7)?;
+        let similarity: f64 = row.try_get(8)?;
+        let similarity = similarity as f32;
+        let target = enrich(
+            &mut tx,
+            model,
+            Evidence {
+                handle: evidence::handle(id, &path, start_line, end_line, &text),
+                root: row.try_get(1)?,
+                path,
+                symbol: row.try_get(3)?,
+                kind: row.try_get(4)?,
+                start_line,
+                end_line,
+                text,
+            },
+        )
+        .await?;
         let mut reasons = vec![format!(
             "stored passage vector cosine similarity {similarity:.3}"
         )];
@@ -216,7 +149,7 @@ pub fn analog(db: &Path, handle: &str, target_root: &Path, limit: usize) -> Resu
             reasons,
         });
     }
-    tx.commit()?;
+    tx.commit().await?;
     Ok(AnalogResult {
         source,
         target_root,
@@ -224,12 +157,15 @@ pub fn analog(db: &Path, handle: &str, target_root: &Path, limit: usize) -> Resu
     })
 }
 
-fn norm(vector: &[f32]) -> f64 {
-    vector
-        .iter()
-        .map(|v| f64::from(*v).powi(2))
-        .sum::<f64>()
-        .sqrt()
+async fn registered(tx: &mut AnyTransaction<'_>, model: &str, path: &str) -> Result<bool> {
+    Ok(!evidence::rows(
+        tx,
+        model,
+        "SELECT path FROM roots WHERE model=$1 AND path=$2",
+        &[model.into(), path.into()],
+    )
+    .await?
+    .is_empty())
 }
 
 fn words(text: &str) -> BTreeSet<String> {
@@ -240,13 +176,25 @@ fn words(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn enrich(db: &Connection, evidence: Evidence) -> Result<AnalogEvidence> {
-    let (signature, line): (String, usize) = db.query_row(
-        "SELECT signature,declaration_line FROM passages WHERE id=?1",
-        params![evidence::parse_handle(&evidence.handle)?],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let outline = evidence::outline_in(db, &evidence)?;
+async fn enrich(
+    tx: &mut AnyTransaction<'_>,
+    model: &str,
+    evidence: Evidence,
+) -> Result<AnalogEvidence> {
+    let id = evidence::parse_handle(&evidence.handle)?;
+    let row = evidence::rows(
+        tx,
+        model,
+        "SELECT signature,declaration_line FROM {passages} WHERE id=$1",
+        &[id.into()],
+    )
+    .await?
+    .into_iter()
+    .next()
+    .context("cited passage is unavailable")?;
+    let signature: String = row.try_get(0)?;
+    let line = evidence::number(&row, 1)?;
+    let outline = evidence::outline_in(tx, model, &evidence).await?;
     let tests = outline
         .declarations
         .into_iter()

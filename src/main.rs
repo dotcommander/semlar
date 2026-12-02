@@ -1,5 +1,3 @@
-mod cli;
-
-fn main() -> anyhow::Result<()> {
-    cli::run()
+fn main() -> std::process::ExitCode {
+    app::configure().run()
 }

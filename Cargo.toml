@@ -1,8 +1,8 @@
 [package]
 name = "semlar"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.99"
 description = "Search local code and notes, trace diagnostics, and build cited review context"
 license = "MIT"
 repository = "https://github.com/dotcommander/semlar"
@@ -12,21 +12,17 @@ default-run = "semlar"
 autobins = false
 
 [lib]
-name = "sem"
+name = "app"
 
 [[bin]]
 name = "semlar"
 path = "src/main.rs"
 
-[[bin]]
-name = "sem"
-path = "src/bin/sem.rs"
-test = false
-
 [dependencies]
 blake3 = "1"
 ignore = "0.4"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rayon = "1"
+laravel-rust = { version = "=0.1.4", default-features = false, features = ["database-postgres", "search"] }
 tree-sitter = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-go = "0.25"
@@ -34,7 +30,6 @@ tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.25"
 tree-sitter-php = "0.24"
 anyhow = "1"
-axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 model2vec-rs = { path = "vendor/model2vec-rs", version = "=0.5.1", default-features = false, features = ["onig", "local-only"] }
 serde = { version = "1", features = ["derive"] }
@@ -50,3 +45,9 @@ proptest = "1"
 [[bench]]
 name = "long_documents"
 harness = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

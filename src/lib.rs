@@ -1,4 +1,4 @@
-//! Local inference for the potion-base-32M sem HTTP server.
+//! Source extraction, local inference and cited retrieval for Semlar.
 use anyhow::{Context, Result, bail, ensure};
 use model2vec_rs::model::StaticModel;
 use std::{
@@ -7,15 +7,36 @@ use std::{
 };
 use unicode_general_category::{GeneralCategory, get_general_category};
 
+macro_rules! fail {
+    ($($message:tt)*) => { return Err(anyhow::anyhow!($($message)*).into()) };
+}
+pub(crate) use fail;
+
+macro_rules! require {
+    ($condition:expr, $($message:tt)*) => {
+        if !$condition { $crate::fail!($($message)*); }
+    };
+}
+pub(crate) use require;
+
 pub mod analog;
+mod app;
+mod config;
+mod console;
 pub mod evidence;
-mod file_rank;
+pub mod impact;
+pub mod models;
+mod routes;
+mod services;
+pub use app::configure;
 mod passages;
+mod ranked_search;
+pub use ranked_search::RankExplanation;
 pub mod refs;
 pub mod relocate;
-mod rerank;
 mod retrieval;
 pub mod review_context;
+mod search_engine;
 mod search_model;
 pub mod store;
 pub mod trace;
@@ -23,7 +44,7 @@ pub use retrieval::{
     ContextResult, ContextSource, Hit, PassageKind, Ranking, SearchIndex, SearchOptions,
     SearchResult,
 };
-pub use search_model::{CODE_MODEL, SearchModel, default_index_path, search_model_dir};
+pub use search_model::{CODE_MODEL, SearchModel, search_model_dir};
 
 pub const MODEL: &str = "potion-base-32M";
 pub const DIM: usize = 512;
@@ -34,7 +55,7 @@ pub fn default_model_dir() -> Result<PathBuf> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .context("set XDG_DATA_HOME or pass --model-dir PATH")?;
+        .context("set XDG_DATA_HOME or set SEMLAR_MODEL_DIR")?;
     Ok(root.join("sem-rs/models").join(MODEL))
 }
 
@@ -90,10 +111,9 @@ impl Embedder {
             }
         }
         // Go's pinned tokenizer frames with [CLS]=2 and [SEP]=3 before taking 256 IDs.
-        texts
-            .iter()
-            .map(|s| self.0.encode_wordpiece_framed(s, 2, 3, 256))
-            .collect()
+        search_model::ordered_batch(texts, |text| {
+            self.0.encode_wordpiece_framed(text, 2, 3, 256)
+        })
     }
 }
 

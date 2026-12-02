@@ -1,8 +1,9 @@
 use crate::{DIM, Embedder, MODEL, default_model_dir};
 use anyhow::{Context, Result, bail, ensure};
 use model2vec_rs::model::StaticModel;
+use rayon::prelude::*;
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -13,17 +14,7 @@ pub fn search_model_dir(name: &str) -> Result<PathBuf> {
     Ok(default_model_dir()?.with_file_name(name))
 }
 
-pub fn default_index_path(name: &str) -> Result<PathBuf> {
-    check_name(name)?;
-    let root = env::var_os("XDG_CACHE_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("set XDG_CACHE_HOME or specify --db")?;
-    Ok(root.join("sem-rs").join(format!("{name}.sqlite3")))
-}
-
-fn check_name(name: &str) -> Result<()> {
+pub(crate) fn check_name(name: &str) -> Result<()> {
     ensure!(
         matches!(name, MODEL | CODE_MODEL),
         "unsupported search model {name:?}"
@@ -45,7 +36,7 @@ impl SearchModel {
         let read = |asset: &str| {
             fs::read(dir.join(asset)).with_context(|| {
                 format!(
-                    "reading {} (run scripts/setup-model --model {name} or supply --model-dir)",
+                    "reading {} (run scripts/setup-model --model {name} or set SEMLAR_MODEL_DIR)",
                     dir.join(asset).display()
                 )
             })
@@ -77,6 +68,10 @@ impl SearchModel {
         })
     }
 
+    pub fn name(&self) -> &'static str {
+        if self.base { MODEL } else { CODE_MODEL }
+    }
+
     pub fn identity(&self) -> &str {
         &self.identity
     }
@@ -94,6 +89,10 @@ impl SearchModel {
         }
     }
 
+    pub fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        ordered_batch(texts, |text| self.embed(text))
+    }
+
     pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
         if text.trim_start().is_empty() {
             bail!("cannot embed empty text");
@@ -104,4 +103,20 @@ impl SearchModel {
             self.model.encode_native_wordpiece(text, 256)
         }
     }
+}
+
+/// Indexed parallel iteration keeps the input order. Short requests avoid
+/// scheduling overhead, and concurrent batches share Rayon's process-wide pool.
+pub(crate) fn ordered_batch(
+    texts: &[String],
+    encode: impl Fn(&str) -> Result<Vec<f32>> + Sync,
+) -> Result<Vec<Vec<f32>>> {
+    if texts.len() < 8 {
+        return texts.iter().map(|text| encode(text)).collect();
+    }
+    texts
+        .par_iter()
+        .with_min_len(4)
+        .map(|text| encode(text))
+        .collect()
 }

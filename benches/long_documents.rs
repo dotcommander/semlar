@@ -1,5 +1,5 @@
+use app::{Embedder, default_model_dir};
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use sem::{Embedder, default_model_dir};
 use std::hint::black_box;
 
 fn long_documents(c: &mut Criterion) {

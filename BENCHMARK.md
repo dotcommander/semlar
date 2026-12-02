@@ -1,0 +1,137 @@
+# Semlar 0.2 retrieval comparison
+
+Measured on an Apple M2 Max running macOS 27.2.1 with PostgreSQL 18.7 on December 2, 2026. The repaired application recovered the 0.1 file and passage hit counts in five model/mode combinations. Code hybrid matched its 28 file hits and returned 21 passage hits against 0.1's 22. For the remaining question, `rust-anything-24`, the correct file ranked first and the passage containing the cycle guard ranked seventh.
+
+The frozen sibling `sem` benchmark has thirty questions and 130 source files across Go sem, Laravel for Rust, and rust-anything. The manifest SHA-256 is `209502a869cc41ff213a933eb3e586253aced3aa17bceab5700a418ba68413c1`. Every input hash matched. Each version indexed 123 files with its ordinary source filters, producing 6,114 base-model passages and 6,011 code-model passages.
+
+A file hit means one of the first five results names an accepted source file. A passage hit also requires its reported line range to contain an accepted anchor line. The questions and anchors were frozen before scoring. Their relevance judgments cover a bounded set of accepted answers.
+
+| Model | Mode | 0.1 file/passage hits | Before repair file/passage hits | Repaired file/passage hits |
+|---|---|---:|---:|---:|
+| Base, 512 dimensions | Lexical | 24/21 | 8/8 | 24/21 |
+| Base, 512 dimensions | Semantic | 20/18 | 20/17 | 20/18 |
+| Base, 512 dimensions | Hybrid | 24/21 | 20/17 | 24/21 |
+| Code, 256 dimensions | Lexical | 24/21 | 9/8 | 24/21 |
+| Code, 256 dimensions | Semantic | 24/19 | 19/18 | 24/19 |
+| Code, 256 dimensions | Hybrid | 28/22 | 20/18 | 28/21 |
+
+All counts are out of thirty questions. The 0.1 baseline was freshly built from this repository's unmodified revision `ca6a03b4eefc958733813f20ce89f8046a6e70d7`. The before and repaired runs used the same persistent corpus paths, PostgreSQL database, passage IDs, and embedding vectors. Both models retained their original passage counts and encoder identities.
+
+## Warm query latency
+
+Each before and repaired model/mode run used its own debug binary process. The process received the thirty queries twice for warmup, followed by seven measured repetitions. Medians and nearest-rank p95 values below cover 210 measured queries per mode. The application's `elapsed_us` measures each search. Discarded warmup queries include lazy model loading and initial connection work. Citation validation ran after each timed batch. Final measurements ran while the other fixture and benchmark loads were idle.
+
+| Model | Mode | Before median | Before p95 | Repaired median | Repaired p95 |
+|---|---|---:|---:|---:|---:|
+| Base | Lexical | 134.09 ms | 140.15 ms | 12.60 ms | 18.88 ms |
+| Base | Semantic | 12.15 ms | 14.54 ms | 10.30 ms | 11.97 ms |
+| Base | Hybrid | 153.23 ms | 184.11 ms | 24.28 ms | 37.49 ms |
+| Code | Lexical | 135.52 ms | 139.78 ms | 12.43 ms | 18.24 ms |
+| Code | Semantic | 7.83 ms | 11.59 ms | 11.74 ms | 13.35 ms |
+| Code | Hybrid | 144.66 ms | 148.82 ms | 20.74 ms | 34.74 ms |
+
+Code semantic search took longer in the repaired local run. Across the thirty questions its result count rose from 89 to 150 of 150 available slots after lowering the similarity cutoff. A shorter follow-up alternated both binaries on the same upgraded database. The repaired binary recorded medians of 8.13 and 8.86 ms, and the pre-repair binary recorded 7.42 and 7.96 ms. The table retains the original seven-round measurements. These measurements cover one sequential run per version on this host. They measure the complete application search path, including database queries and result construction. The 0.1 receipt supplies relevance and citation evidence. It has no directly comparable latency measurement because its optimized build and measurement protocol differ.
+
+An intermediate repair exposed a query-plan problem that repeatedly calculated scoped document statistics. That run was stopped before the final measurement. Its partial diagnostic results are retained separately from the paired before/final receipt.
+
+## Indexing and migration cost
+
+First-time indexing used separate fresh databases with the identical persistent frozen corpus. Timings include process startup, model loading, extraction, embedding, passage writes, and native search indexing. The repaired indexing measurement used the finalized index/storage implementation before the last query-only adjustment.
+
+| Model | Before first index | Repaired first index | Passages | New embeddings |
+|---|---:|---:|---:|---:|
+| Base | 9.73 s | 16.17 s | 6,114 | 5,966 |
+| Code | 49.30 s | 53.36 s | 6,011 | 5,863 |
+
+Each model reused 148 duplicate-content embeddings in both versions. The repaired index stores native search postings and inline vectors. Its first-time indexing added 6.43 seconds for base and 4.06 seconds for code in this run. Before the final query measurements, an unchanged refresh of each existing model reported all 123 files unchanged and zero new embeddings.
+
+On the populated paired database, migration `000002_add_passage_terms` took 4.20 seconds and `000003_inline_embeddings` took 2.10 seconds, including command startup. Applying all three migrations to the separate empty indexing database took 91 ms. One original pre-upgrade citation per model was saved before migration and resolved afterward with exactly the same handle, path, lines, and text. The final binary reported no pending migrations.
+
+## Citations and identities
+
+The benchmark exercised the actual binaries, stdin batch queries, JSON output, all three ranking modes, and citation lookup. Every distinct returned citation was resolved through `get` and checked against its original search result and the exact source excerpt within its stated lines. All 523 citations from 0.1, 225 from before repair, and 523 from the final repaired run passed.
+
+The base encoder identity was `potion-base-32M/encoding-v1/fca56a254fae6b1757b328621f336f4b618279ee16815dc8c8a542af6f31c019`. The code identity was `potion-code-16M-v2/encoding-v1/895f6cd8b359e9336b68a24347c629f5e6b8defcbfcab6bc53a5d40d7d514550`.
+
+| Executable | SHA-256 |
+|---|---|
+| 0.1 baseline | `60b289c2e2acc5c315e67fefcb93d0e04860cd21a69ed16e9e7809d3de75c4d0` |
+| Before repair | `9f17570a2c8a3ab19977d0e401fe97787e2003dde62d3549f41014140b99dd34` |
+| Final repaired | `1ab6df8ce59479fc5f91e0c5f07acf6155584cfde3dd5aa6ca50b3e9f672c790` |
+| Repaired index/storage measurement | `3377791a218f8701d227434f6c616191e060adca7eb822260696fe66219be339` |
+
+HTTP behavior, concurrent refreshes, rollback, and the other evidence workflows have separate acceptance checks.
+
+## Reproduce
+
+Prepare both pinned models with `scripts/setup-model`. Retain the source checkouts named in `../sem/fixtures/retrieval/questions.json`. Build the 0.1 revision in a separate temporary checkout and build the current `semlar` binary. Create a dedicated PostgreSQL database, set `DATABASE_URL`, and run its migrations.
+
+```sh
+export DATABASE_URL=postgres://localhost/semlar_benchmark
+target/debug/semlar migrate --force
+python3 scripts/retrieval_bench.py \
+  --baseline-binary /path/to/0.1/target/release/semlar \
+  --baseline-revision ca6a03b4eefc958733813f20ce89f8046a6e70d7 \
+  --binary target/debug/semlar \
+  --out .work/retrieval-benchmark-reproduced.json
+```
+
+`--manifest` selects another location for the frozen manifest. A paired repair run can use `--phase laravel --label before` and `--phase laravel --label after` with the same `--work-dir`, database, and output file. The defaults discard two warmup rounds and measure seven rounds inside one process per mode. The harness writes per-query timing samples, top-five results, index statistics, source hashes, and binary identities.
+
+## Follow-up Laravel query and cache optimizations
+
+This comparison uses the repaired 0.2 binary above as the control. Each model and mode received the same thirty questions on the same PostgreSQL index. Separate debug processes ran in prior, optimized, optimized, prior order. Each process discarded one warmup round and timed three rounds, yielding 180 observations per binary per mode. Every ordered hit, including its citation and excerpt, matched. Thirty additional hybrid comparisons covered limits 5, 20, 21, 32 and 100, including root and source-kind filters.
+
+| Model | Mode | Prior median (ms) | Prior p95 (ms) | Optimized median (ms) | Optimized p95 (ms) |
+|---|---|---:|---:|---:|---:|
+| Base | lexical | 11.22 | 16.53 | 11.27 | 16.88 |
+| Base | semantic | 11.11 | 13.26 | 11.61 | 13.80 |
+| Base | hybrid | 23.80 | 38.33 | 22.82 | 35.22 |
+| Code | lexical | 12.80 | 18.95 | 12.84 | 19.55 |
+| Code | semantic | 11.86 | 13.80 | 10.92 | 13.63 |
+| Code | hybrid | 20.71 | 33.59 | 20.12 | 31.76 |
+
+Fresh indexing of the same 123 files in separate databases took 14.94 s before and 14.57 s after for base, and 51.89 s before and 51.79 s after for code. These are single paired observations per model. Both binaries produced matching index statistics and byte-identical ordered exports of passage IDs, paths, lines, excerpts, vectors and cached vectors with their keys. The integration fixture counted three embedding-cache insert statements for 205 new vectors, followed by zero additional inserts on an unchanged refresh.
+
+The paired measurements and binary-export digests are in `.work/benchmark/optimization-results.json`.
+
+A temporary instrumented build timed the optimized code-model semantic path separately. For 210 warm top-five queries, Laravel ranked-key retrieval (including query embedding) took 8.19 ms median and 9.27 ms p95. Loading the projected fields, restoring rank order and constructing citations took 1.29 ms median and 1.85 ms p95. Transaction setup and model identity checks sit outside these two timers. These measurements locate time within the optimized path.
+
+## Release comparison with pre-Laravel Semlar
+
+These timings compare Semlar 0.1 at `ca6a03b4` with the Laravel Rust 0.2 release build on the frozen corpus. Each model and mode ran two warmup rounds and seven measured rounds of 30 questions. Latencies cover the application's warm search path. The hit columns give the numbers of questions with an accepted file and an anchored passage among the first five results.
+
+| Model and mode | 0.1 file / passage | 0.2 file / passage | 0.1 median / p95 (ms) | 0.2 median / p95 (ms) |
+|---|---:|---:|---:|---:|
+| Base lexical | 24 / 21 | 24 / 21 | 1.96 / 3.06 | 10.81 / 16.48 |
+| Base semantic | 20 / 18 | 20 / 18 | 8.35 / 8.87 | 5.97 / 6.18 |
+| Base hybrid | 24 / 21 | 24 / 21 | 10.76 / 12.25 | 17.78 / 24.17 |
+| Code lexical | 24 / 21 | 24 / 21 | 2.08 / 3.23 | 10.54 / 16.04 |
+| Code semantic | 24 / 19 | 24 / 19 | 4.65 / 4.90 | 4.78 / 6.23 |
+| Code hybrid | 28 / 22 | 28 / 21 | 7.34 / 8.50 | 16.96 / 23.37 |
+| Code hybrid with 0.2 `--rerank` | 28 / 22 | 28 / 22 | 7.34 / 8.50 | 17.96 / 25.97 |
+
+The optional reranker moved the cycle guard for `rust-anything-24` from seventh to third. On 33 held-out questions, both settings scored 28 files and 23 passages for base and 31 files and 25 passages for code. On six fresh questions, both settings and models scored six files and five passages. The separate debug acceptance run recorded a reranked code-hybrid p95 of 35.63 ms against the preset 34.94 ms ceiling, so the default remains ordinary hybrid.
+
+Across both release binaries, 1,048 distinct binary/model/citation combinations resolved through the CLI to the original source lines. The local release receipt is `.work/benchmark/features-release.json`. The timings precede the batch encoder change below. On the final release build, all 210 query configurations retained their ordered top-five source locations and anchor outcomes.
+
+### Laravel's vector index on this corpus
+
+Laravel Rust documents `table.vector_index("embedding")` for an existing vector column. We tested it on a disposable copy of the 6,011-passage code index. PostgreSQL selected HNSW for nearest-neighbor search. On 30 questions with three timed rounds, semantic p95 fell from 4.11 to 0.84 ms. The aggregate hit counts held at 24 files and 19 passages, although three questions returned a different ordered top five. Reranked hybrid passage hits fell from 22 to 21. Ten root- and kind-filtered searches returned only 12 of the 50 hits returned by exact search. Semlar therefore retains exact cosine search by default. This experiment used the default HNSW settings. [Laravel Rust schema guide](https://docs.rs/crate/laravel-rust/0.1.4/source/docs/schema.md) · [pgvector indexing and filtering](https://github.com/pgvector/pgvector#filtering)
+
+## Batch embedding throughput
+
+The control is the serial 0.2 release immediately before the batch change. The updated service uses the same scalar encoder for each row, distributing batches of eight or more across a shared Rayon pool. Laravel Search indexing and the HTTP endpoint share that encoder.
+
+| Model | Texts per request | Serial JSON median (ms) | Parallel JSON median (ms) | Packed float32 median (ms) | Packed float32 p95 (ms) | Packed texts/s at median |
+|---|---:|---:|---:|---:|---:|---:|
+| Base | 1 | 0.216 | 0.196 | 0.203 | 0.216 | 4,931 |
+| Base | 100 | 3.559 | 2.823 | 1.363 | 1.537 | 73,356 |
+| Base | 256 | 9.364 | 6.730 | 2.912 | 3.220 | 87,898 |
+| Code | 1 | 0.455 | 0.433 | 0.420 | 0.435 | 2,383 |
+| Code | 100 | 17.862 | 4.780 | 3.896 | 4.098 | 25,665 |
+| Code | 256 | 46.914 | 10.887 | 8.987 | 9.691 | 28,487 |
+
+A single local HTTP client posted deterministic source excerpts from the frozen corpus over a persistent loopback connection. The 256-text request contained 223,626 bytes of source text, with a median of 855 bytes per excerpt. Each measurement includes request transfer, encoding, response serialization and reading the full body. It excludes cold model loading, client-side float decoding and database writes. Each model ran in serial, parallel, parallel, serial order, with two warmup requests per size and format in each process and 20 measured requests per table cell across both processes.
+
+At 256 texts, the packed responses were 524,288 bytes for base and 262,144 bytes for code, down from 1,627,120 and 796,683 bytes of JSON. For both models at all three sizes, decoding the serial and parallel JSON to float32 produced byte-identical matrices to the packed responses. Raw samples, executable hashes and vector digests are in `.work/benchmark/embed-throughput.json`.

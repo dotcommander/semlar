@@ -1,9 +1,8 @@
 //! Explicit, model-free proposals for retired citations. Never rebind a handle.
 use crate::{evidence, store};
-use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, params};
+use laravel::Result;
 use serde::Serialize;
-use std::{fmt, path::Path};
+use std::fmt;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,11 +55,10 @@ pub struct RelocateResult {
     pub message: String,
 }
 
-pub fn relocate(path: &Path, cited_handle: &str, limit: usize) -> Result<RelocateResult> {
-    ensure!(limit > 0, "relocation limit must be greater than zero");
+pub async fn relocate(model: &str, cited_handle: &str, limit: usize) -> Result<RelocateResult> {
+    crate::require!(limit > 0, "relocation limit must be greater than zero");
     evidence::parse_handle(cited_handle)?;
-    let mut db = store::open_read(path)?;
-    let tx = db.transaction()?;
+    let mut tx = evidence::snapshot().await?;
     let mut result = RelocateResult {
         handle: cited_handle.to_owned(),
         status: RelocateStatus::HistoryUnavailable,
@@ -76,70 +74,49 @@ pub fn relocate(path: &Path, cited_handle: &str, limit: usize) -> Result<Relocat
     };
     // Ordinary handle validation is the only path that can identify a current
     // citation. A stale row ID alone never authorizes a historical match.
-    match evidence::validated(&tx, cited_handle) {
+    match evidence::validated(&mut tx, model, cited_handle).await {
         Ok((current, _)) => {
             result.status = RelocateStatus::Current;
             result.current = Some(current);
             result.message = "The exact citation is still current in the index.".into();
-            tx.commit()?;
+            tx.commit().await?;
             return Ok(result);
         }
-        Err(err) if err.is::<rusqlite::Error>() => return Err(err),
-        Err(_) => {} // The well-formed citation is stale or absent.
+        Err(err) if err.is::<evidence::CitationUnavailable>() => {}
+        Err(err) => return Err(err),
     }
-    let has_history: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='passage_history')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_history {
-        tx.commit()?;
-        return Ok(result);
-    }
-    let previous = tx
-        .query_row(
-            "SELECT root,path,symbol,kind,start_line,end_line,declaration_line,signature_hash,
-         content_hash,normalized_hash FROM passage_history WHERE handle=?1",
-            [cited_handle],
-            |r| {
-                Ok(HistoricalCitation {
-                    root: r.get(0)?,
-                    path: r.get(1)?,
-                    symbol: r.get(2)?,
-                    kind: r.get(3)?,
-                    start_line: r.get(4)?,
-                    end_line: r.get(5)?,
-                    declaration_line: r.get(6)?,
-                    signature_hash: r.get(7)?,
-                    content_hash: r.get(8)?,
-                    normalized_hash: r.get(9)?,
-                })
-            },
-        )
-        .optional()?;
-    let Some(previous) = previous else {
-        tx.commit()?;
+    let previous = evidence::rows(&mut tx, model,
+        "SELECT root,path,symbol,kind,start_line,end_line,declaration_line,signature_hash,content_hash,normalized_hash FROM passage_history WHERE handle=$1 AND model=$2",
+        &[cited_handle.into(), model.into()]).await?.into_iter().next();
+    let Some(row) = previous else {
+        tx.commit().await?;
         return Ok(result);
     };
+    let previous = HistoricalCitation {
+        root: row.try_get(0)?,
+        path: row.try_get(1)?,
+        symbol: row.try_get(2)?,
+        kind: row.try_get(3)?,
+        start_line: evidence::number(&row, 4)?,
+        end_line: evidence::number(&row, 5)?,
+        declaration_line: evidence::number(&row, 6)?,
+        signature_hash: row.try_get(7)?,
+        content_hash: row.try_get(8)?,
+        normalized_hash: row.try_get(9)?,
+    };
     {
-        let mut statement = tx.prepare(
-            "SELECT p.id,p.path,p.symbol,p.kind,p.signature,p.start_line,p.end_line,p.text
-             FROM passages p JOIN files f ON f.path=p.path WHERE p.root=?1 ORDER BY p.path,p.start_line,p.id",
-        )?;
-        let rows = statement.query_map(params![previous.root], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, usize>(5)?,
-                r.get::<_, usize>(6)?,
-                r.get::<_, String>(7)?,
-            ))
-        })?;
+        let rows = evidence::rows(&mut tx, model,
+            "SELECT id,path,symbol,kind,signature,start_line,end_line,text FROM {passages} WHERE root=$1 ORDER BY path,start_line,id",
+            &[previous.root.as_str().into()]).await?;
         for row in rows {
-            let (id, path, symbol, kind, signature, start_line, end_line, text) = row?;
+            let id: i64 = row.try_get(0)?;
+            let path: String = row.try_get(1)?;
+            let symbol: String = row.try_get(2)?;
+            let kind: String = row.try_get(3)?;
+            let signature: String = row.try_get(4)?;
+            let start_line = evidence::number(&row, 5)?;
+            let end_line = evidence::number(&row, 6)?;
+            let text: String = row.try_get(7)?;
             let mut reasons = Vec::new();
             let same_content =
                 blake3::hash(text.as_bytes()).to_hex().as_str() == previous.content_hash;
@@ -211,11 +188,11 @@ pub fn relocate(path: &Path, cited_handle: &str, limit: usize) -> Result<Relocat
     result.message = if result.candidates.is_empty() {
         "History retained, but no supported candidate remains in this root. Search again.".into()
     } else {
-        "Proposals only; inspect a candidate with sem get before using its new handle. No replacement was selected.".into()
+        "Proposals only; inspect a candidate with semlar get before using its new handle. No replacement was selected.".into()
     };
     result.candidates.truncate(limit);
     result.previous = Some(previous);
-    tx.commit()?;
+    tx.commit().await?;
     Ok(result)
 }
 

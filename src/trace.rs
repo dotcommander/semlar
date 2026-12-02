@@ -1,9 +1,9 @@
 //! Conservative, model-free diagnostic navigation over a committed index snapshot.
 use crate::{evidence, store};
-use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, Transaction, params};
+use laravel::Result;
+use laravel::db::{AnyRow, AnyTransaction, sqlx::AssertSqlSafe};
 use serde::Serialize;
-use std::{collections::HashSet, fmt, path::Path};
+use std::{collections::HashSet, fmt};
 
 const MAX_INPUT: usize = 64 * 1024;
 const MAX_LOCATIONS: usize = 32;
@@ -52,40 +52,44 @@ impl fmt::Display for TraceResult {
 /// Input is limited to 64 KiB; at most 1,024 colon positions, 32 locations,
 /// 8 KiB of message text, 16 FTS terms, 256 message candidates, 128 literals
 /// per candidate and 20 excerpts (each at most 64 KiB) are considered.
-pub fn trace(db: &Path, diagnostic: &str, limit: usize) -> Result<TraceResult> {
-    ensure!(
+pub async fn trace(model: &str, diagnostic: &str, limit: usize) -> Result<TraceResult> {
+    crate::require!(
         diagnostic.len() <= MAX_INPUT,
         "diagnostic exceeds 64 KiB limit"
     );
-    let mut db = store::open_read(db)?;
-    let tx = db.transaction()?;
+    let table = store::passage_table(model)?;
+    let mut tx = evidence::snapshot().await?;
     let cap = limit.min(MAX_HITS);
     let mut result = TraceResult {
         hits: Vec::new(),
         truncated: false,
     };
     if cap == 0 {
-        tx.commit()?;
+        tx.commit().await?;
         return Ok(result);
     }
     let locations = locations(diagnostic);
     result.truncated = locations.len() > MAX_LOCATIONS || diagnostic.matches(':').count() > 1024;
     let mut seen = HashSet::new();
     for location in locations.iter().take(MAX_LOCATIONS) {
-        let paths = matching_paths(&tx, &location.path)?;
+        let paths = matching_paths(&mut tx, model, &location.path).await?;
         // A basename or relative suffix shared by roots is not resolved by row order.
         if paths.len() != 1 {
             continue;
         }
         let hit = tx
-            .query_row(
-                "SELECT id,path,start_line,end_line,text FROM passages
-             WHERE path=?1 AND ?2 BETWEEN start_line AND end_line AND length(CAST(text AS BLOB))<=?3
-             ORDER BY end_line-start_line,start_line,id LIMIT 1",
-                params![paths[0], location.line, MAX_TEXT],
-                |row| passage(row, location.line, "observed location", &location.fragment),
-            )
-            .optional()?;
+            .query(AssertSqlSafe(format!(
+                "SELECT id,path,start_line,end_line,text FROM {table}
+                 WHERE path=$1 AND $2 BETWEEN start_line AND end_line AND octet_length(text)<=$3
+                 ORDER BY end_line-start_line,start_line,id LIMIT 1"
+            )))
+            .bind(&paths[0])
+            .bind(location.line as i64)
+            .bind(MAX_TEXT as i64)
+            .select_one()
+            .await?
+            .map(|row| passage(&row, location.line, "observed location", &location.fragment))
+            .transpose()?;
         if let Some(hit) = hit
             && seen.insert((hit.path.clone(), hit.line))
         {
@@ -93,27 +97,22 @@ pub fn trace(db: &Path, diagnostic: &str, limit: usize) -> Result<TraceResult> {
         }
     }
     if result.hits.is_empty() {
-        message_hits(&tx, diagnostic, &mut result)?;
+        message_hits(&mut tx, table, diagnostic, &mut result).await?;
     }
     if result.hits.len() > cap {
         result.truncated = true;
         result.hits.truncate(cap);
     }
-    tx.commit()?;
+    tx.commit().await?;
     Ok(result)
 }
 
-fn passage(
-    row: &rusqlite::Row<'_>,
-    line: usize,
-    reason: &str,
-    fragment: &str,
-) -> rusqlite::Result<TraceHit> {
-    let id = row.get(0)?;
-    let path: String = row.get(1)?;
-    let start_line = row.get(2)?;
-    let end_line = row.get(3)?;
-    let text: String = row.get(4)?;
+fn passage(row: &AnyRow, line: usize, reason: &str, fragment: &str) -> Result<TraceHit> {
+    let id = row.try_get("id")?;
+    let path: String = row.try_get("path")?;
+    let start_line = row.try_get::<i64>("start_line")? as usize;
+    let end_line = row.try_get::<i64>("end_line")? as usize;
+    let text: String = row.try_get("text")?;
     Ok(TraceHit {
         handle: evidence::handle(id, &path, start_line, end_line, &text),
         path,
@@ -186,17 +185,20 @@ fn locations(input: &str) -> Vec<Location> {
     found
 }
 
-fn matching_paths(tx: &Transaction<'_>, path: &str) -> Result<Vec<String>> {
-    // Absolute external stack frames must never be remapped by basename.
-    let mut stmt = tx.prepare(
-        "SELECT path FROM files WHERE path=?1 OR (?2=0 AND substr(path,-length(?3))=?3) ORDER BY path LIMIT 2"
-    )?;
-    Ok(stmt
-        .query_map(
-            params![path, path.starts_with('/'), format!("/{path}")],
-            |row| row.get(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+async fn matching_paths(
+    tx: &mut AnyTransaction<'_>,
+    model: &str,
+    path: &str,
+) -> Result<Vec<String>> {
+    let rows = tx.query("SELECT path FROM files WHERE model=$1 AND (path=$2 OR ($3 AND right(path,length($4))=$4)) ORDER BY path LIMIT 2")
+        .bind(model)
+        .bind(path)
+        .bind(!path.starts_with('/'))
+        .bind(format!("/{path}"))
+        .select().await?;
+    rows.into_iter()
+        .map(|row| Ok(row.try_get("path")?))
+        .collect()
 }
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
@@ -240,7 +242,12 @@ fn distinctive(text: &str) -> bool {
     normalized.len() >= 12 && useful >= 2
 }
 
-fn message_hits(tx: &Transaction<'_>, input: &str, result: &mut TraceResult) -> Result<()> {
+async fn message_hits(
+    tx: &mut AnyTransaction<'_>,
+    table: &str,
+    input: &str,
+    result: &mut TraceResult,
+) -> Result<()> {
     // Frame metadata is useful for locations, never for message retrieval.
     let mut message: String = input
         .lines()
@@ -273,24 +280,38 @@ fn message_hits(tx: &Transaction<'_>, input: &str, result: &mut TraceResult) -> 
         .filter(|w| w.len() >= 4 && w.len() <= 64)
         .filter_map(|w| {
             let w = w.to_ascii_lowercase();
-            terms.insert(w.clone()).then(|| format!("\"{w}\""))
+            terms.insert(w.clone()).then(|| format!("'{w}'"))
         })
         .take(16)
         .collect::<Vec<_>>()
-        .join(" OR ");
+        .join(" | ");
     if query.is_empty() {
         return Ok(());
     }
-    let mut stmt = tx.prepare(
-        "SELECT p.id,p.path,p.start_line,p.end_line,p.text FROM passage_fts
-         JOIN passages p ON p.id=passage_fts.rowid WHERE passage_fts MATCH ?1
-         AND length(CAST(p.text AS BLOB))<=?2 ORDER BY passage_fts.rank,p.id LIMIT ?3",
-    )?;
-    let candidates = stmt
-        .query_map(params![query, MAX_TEXT, MAX_CANDIDATES + 1], |row| {
-            passage(row, row.get(2)?, "literal message", "")
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Candidate lookup is model-free. Only verified source literals below
+    // establish a diagnostic emitter, regardless of this broad text match.
+    let rows = tx
+        .query(AssertSqlSafe(format!(
+            "SELECT id,path,start_line,end_line,text FROM {table}
+         WHERE to_tsvector('simple',text) @@ to_tsquery('simple',$1)
+         AND octet_length(text)<=$2 ORDER BY id LIMIT $3"
+        )))
+        .bind(&query)
+        .bind(MAX_TEXT as i64)
+        .bind((MAX_CANDIDATES + 1) as i64)
+        .select()
+        .await?;
+    let candidates = rows
+        .iter()
+        .map(|row| {
+            passage(
+                row,
+                row.try_get::<i64>("start_line")? as usize,
+                "literal message",
+                "",
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
     result.truncated |= candidates.len() > MAX_CANDIDATES;
     let mut seen = HashSet::new();
     for mut hit in candidates.into_iter().take(MAX_CANDIDATES) {
