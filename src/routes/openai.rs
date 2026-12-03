@@ -98,10 +98,8 @@ pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel
     if let Err(message) = super::validate_texts(&texts) {
         return Ok(invalid(message, Some("input")));
     }
-    let requested = match request.model.as_str() {
-        SDK_MODEL_ALIAS => None,
-        name => Some(name),
-    };
+    let name = request.model.as_str();
+    let requested = (name != SDK_MODEL_ALIAS).then_some(name);
     let selected = match encoder.embedding_kind(requested) {
         Ok(kind) => kind,
         Err(err) => return Ok(invalid(err, Some("model"))),

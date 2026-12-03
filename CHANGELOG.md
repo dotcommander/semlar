@@ -8,6 +8,7 @@
 - Use the companion `semlar-review` CLI to retrieve context for a diff or verify a patch citation. Existing `semlar review-context` and `semlar get HANDLE --patch FILE` commands remain available.
 - Select the local encoder per embedding request and read its identity from `X-Semlar-Model-Identity`. On `/v1/embeddings`, `text-embedding-3-small` selects the server default. Unknown names return HTTP 400.
 - Browser clients now need a same-origin path to the indexed HTTP endpoints. Local CLI and direct HTTP requests continue to work.
+- Keep Potion Code v2 as the recommended model for cited code search. The [CPU embedding comparison](BENCHMARK.md#winter-2026-cpu-embedding-comparison) reports where Granite and Bekko helped and where they fell short.
 
 **Upgrade from 0.3.0.** Apply the database migrations before starting the new service. Refresh existing roots to populate generations and citation offsets. [Upgrade instructions](docs/setup.md#upgrade-a-running-search-service)
 

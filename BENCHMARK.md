@@ -174,3 +174,32 @@ python3 scripts/diagnostic_bench.py --jskill /path/to/jskill \
   --baseline /path/to/previous/semlar --candidate target/release/semlar \
   --database-url postgresql://localhost/semlar_diagnostic_bench
 ```
+
+## Winter 2026 CPU embedding comparison
+
+**Retain Potion Code v2 for cited code retrieval.** On the 33 held-out questions, ordinary hybrid search returned the accepted file and source lines in the top five for 25 questions with Potion, 22 with Granite and 21 with Bekko. Granite recovered one passage Potion missed and lost four that Potion found. Bekko lost four and gained none. All citations resolved correctly.
+
+| Model | Frozen hybrid file / anchored hits @5 (30) | Held-out hybrid file / anchored hits @5 (33) | Held-out hybrid median / p95 | Fresh code index | Application size |
+|---|---:|---:|---:|---:|---:|
+| Potion Code v2, 256d | 28 / 21 | 31 / **25** | 16.67 / 23.90 ms | 7.51 s | 80.70 MiB |
+| Bekko Static v1, 512d FP16 | 24 / 21 | 27 / **21** | 18.63 / 26.05 ms | 10.61 s | 99.05 MiB |
+| IBM Granite 97M Multilingual R2, 384d | 25 / 22 | 28 / **22** | 23.86 / 31.03 ms | 270.99 s | 89.00 MiB |
+
+The table below lists every held-out hybrid question whose anchored outcome changed against Potion. A loss identifies the passage Potion returned. A gain identifies the passage the candidate recovered. Both candidates missed the same three Laravel application passages.
+
+| Question | Returned passage in frozen source | Bekko vs Potion | Granite vs Potion |
+|---|---|---|---|
+| Where do scoped npm subpath imports reduce to the package name? | `rust-anything/src/ts/deps.rs:35–47` (anchor 36) | Both missed | Gain |
+| Where is a session status message shared with Inertia pages? | `laravel/app/src/http/middleware/handle_inertia_requests.rs:7–12` (anchor 10) | Loss | Loss |
+| Where is the Inertia error component chosen? | `laravel/app/src/http/middleware/handle_inertia_requests.rs:14–16` (anchor 15) | Loss | Loss |
+| Where is the JSON endpoint exposing the framework version registered? | `laravel/app/src/routes/api.rs:4–6` (anchor 5) | Loss | Loss |
+| How does panic detection honor an INFALLIBLE comment on the previous line? | `rust-anything/src/error_paths.rs:208–234` (anchor 224) | Loss | Both hit |
+| Which HTTP methods bypass the default CSRF middleware checks? | `laravel/docs/csrf.md:22–30` (anchor 28) | Both hit | Loss |
+
+Granite did improve **semantic-only** anchored retrieval, reaching 21/30 frozen and 21/33 held-out against Potion's 19/30 and 19/33. Bekko scored 17/30 and 13/33. The single lexical control scored 21/30 and 21/33. Across both question sets, all three hybrid runs reached the accepted lines for 9/9 exact identifiers and 4/10 symptom queries. Potion found the right file for all ten symptom queries. Both candidates found it for nine.
+
+On the 24-question documentation fixture, semantic search ranked the expected passage first for Potion 18 times, Bekko 21 times and Granite 24 times. Top-five counts were 24, 23 and 24 respectively. Hybrid ranked the expected passage first on all 24 questions for every model. At the default clustering threshold of 0.75, Granite grouped 8/12 related Laravel documentation pairs and falsely merged 2/12 unrelated pairs. Potion and Bekko each grouped 2/12 related pairs and falsely merged 0/12.
+
+The December 2–3 run used isolated CPU release builds on the M2 Max. PostgreSQL indexed the same 6,011 ordered code passages and 24 ordered documentation passages for every model. Both candidate encoders matched their reference implementations within a maximum absolute error of `2.4e-7`. Neither truncated any passage or query. Every distinct citation from search or clustering passed Semlar lookup and frozen-source checks, covering 6,011 code citations and 24 documentation citations per model.
+
+The latency columns use 231 warm held-out queries per model after two discarded rounds. The fresh-index column measures one end-to-end CLI run per model, after schema migration. The candidate timings include local Python worker communication and ONNX CPU inference. Potion used its native Rust encoder. The relative costs apply to these implementations and this corpus.
