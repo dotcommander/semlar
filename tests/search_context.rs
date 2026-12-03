@@ -284,3 +284,39 @@ fn explanations_preserve_order_and_report_only_executed_ranking_legs() -> Result
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn diagnostic_boosts_are_bounded_by_file_and_explained() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("service")?;
+    for name in ["reader", "writer", "sender", "worker"] {
+        fs::write(
+            root.join(format!("{name}.go")),
+            format!(
+                "package app\nfunc {name}(jobTimeout int) error {{\n if jobTimeout == 0 {{\n  return errors.New(\"invalid job timeout\")\n }}\n return nil\n}}\n"
+            ),
+        )?;
+    }
+    fixture.index(BASE, &[&root])?;
+    let query = "why is job_timeout rejected?";
+    let hits_for = |rerank| fixture.json(BASE, &["search", query, rerank, "--explain", "--json"]);
+    let baseline = hits_for("--rerank=false")?;
+    assert!(
+        array(&baseline, "hits")
+            .iter()
+            .all(|h| h["explanation"]["diagnostic_boost"].is_null())
+    );
+    let ranked = hits_for("--rerank")?;
+    let boosted_paths: std::collections::HashSet<_> = array(&ranked, "hits")
+        .iter()
+        .filter(|h| {
+            h["explanation"]["diagnostic_boost"]
+                .as_f64()
+                .is_some_and(|boost| boost > 0.0)
+        })
+        .map(|h| h["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(boosted_paths.len(), 3);
+    Ok(())
+}

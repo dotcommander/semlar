@@ -1,0 +1,22 @@
+[
+  {
+    "id": "omitted-lock-wait",
+    "revision": "9e3b0c98535447d3d749a68fcad1259669b52bba",
+    "query": "Config validation rejected metrics-enabled configs without lock_wait",
+    "causal": ["internal/selection/config.go", 281, "c.Metrics.LockWait <= 0"],
+    "supporting_test": ["internal/selection/metrics_test.go", 39, "lock_wait %s"],
+    "test_query": "Which test requires a positive lock_wait when metrics are enabled?"
+  },
+  {
+    "id": "missing-selection-file",
+    "revision": "cda1ba85568b0e7aed30bb9426022bbd9edf95fd",
+    "query": "Why is a missing --selection-config path rejected on first use?",
+    "causal": ["internal/commands/commands.go", 34, "existingfile"]
+  },
+  {
+    "id": "hidden-markdown",
+    "revision": "1214d92aa0801e294872fef3f47783755d8b52a5",
+    "query": "Why do hidden Markdown files unexpectedly appear in knowledge search?",
+    "causal": ["internal/knowledge/knowledge.go", 55, "entry.Type().IsRegular()"]
+  }
+]

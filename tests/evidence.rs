@@ -152,3 +152,42 @@ fn refs_return_exact_lines_grouped_by_source_kind_without_model_assets() -> Resu
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires PostgreSQL"]
+fn refs_batch_boundaries_preserve_line_order_deduplication_and_group_limits() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for (model, table) in [(BASE, "base_passages"), (CODE, "code_passages")] {
+        // Adjacent excerpts overlap one source line, including at each batch
+        // boundary. Substring-only rows sort first and must not create groups.
+        fixture.sql(&format!(
+            "INSERT INTO {table} (path,root,symbol,kind,start_line,end_line,text,content_hash,signature,identifiers,declaration_line)
+             SELECT '/project/file.rs','/project','',kind,n,n+1,E'needle\\nneedle\\n','','','',0
+             FROM generate_series(1,300) n CROSS JOIN (VALUES ('code'),('note'),('test'),('zz-custom')) kinds(kind);
+             INSERT INTO {table} (path,root,symbol,kind,start_line,end_line,text,content_hash,signature,identifiers,declaration_line)
+             VALUES ('/project/a.rs','/project','','other',1,1,'needle_suffix','','','',0)"
+        ))?;
+        let all = fixture.json(model, &["refs", "needle", "--limit", "1000", "--json"])?;
+        assert_eq!(all["groups"].as_object().unwrap().len(), 4);
+        for kind in ["code", "note", "test", "zz-custom"] {
+            let group = &all["groups"][kind];
+            assert_eq!(group["truncated"], false);
+            let lines = array(group, "lines");
+            assert_eq!(lines.len(), 301);
+            for (offset, line) in lines.iter().enumerate() {
+                assert_eq!(line["line"], offset + 1);
+                assert_eq!(line["path"], "/project/file.rs");
+                assert_eq!(line["text"], "needle");
+            }
+        }
+        let limited = fixture.json(model, &["refs", "needle", "--limit", "130", "--json"])?;
+        for kind in ["code", "note", "test", "zz-custom"] {
+            assert_eq!(limited["groups"][kind]["truncated"], true);
+            assert_eq!(
+                array(&limited["groups"][kind], "lines"),
+                &array(&all["groups"][kind], "lines")[..130]
+            );
+        }
+    }
+    Ok(())
+}

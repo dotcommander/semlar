@@ -18,11 +18,22 @@ struct Server {
 
 impl Server {
     fn start(fixture: &Fixture, model: &str) -> Result<Self> {
+        Self::launch(fixture.command(model, &[]))
+    }
+
+    fn embeddings(model: &str) -> Result<Self> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_semlar"));
+        command
+            .env("SEMLAR_MODEL", model)
+            .env("DATABASE_URL", "postgresql://127.0.0.1:1/unused");
+        Self::launch(command)
+    }
+
+    fn launch(mut command: Command) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         drop(listener);
-        let child = fixture
-            .command(model, &[])
+        let child = command
             .env("SERVER_HOST", "127.0.0.1")
             .env("SERVER_PORT", port.to_string())
             .env("APP_URL", format!("http://127.0.0.1:{port}"))
@@ -235,9 +246,8 @@ fn http_rejects_invalid_input_and_preserves_backend_error_status() -> Result<()>
 }
 
 #[test]
-#[ignore = "requires curl, PostgreSQL and both pinned models"]
+#[ignore = "requires curl and all three pinned models"]
 fn batch_embeddings_preserve_order_and_wire_bits() -> Result<()> {
-    let fixture = Fixture::new()?;
     let long = "many ".repeat(350);
     let texts = [
         "Café δ",
@@ -249,11 +259,36 @@ fn batch_embeddings_preserve_order_and_wire_bits() -> Result<()> {
         "[SEP]",
         "tail",
     ];
-    for model in [BASE, CODE] {
-        let server = Server::start(&fixture, model)?;
+    for (model, dim) in [(BASE, 512), (CODE, 256), (app::RETRIEVAL_MODEL, 512)] {
+        let server = Server::embeddings(model)?;
+        let health = Command::new("curl")
+            .args(["-fsS", &format!("{}/health", server.origin)])
+            .output()?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&health.stdout)?,
+            json!({"status":"ok", "model":model, "dim":dim})
+        );
         let (status, json) = server.post("/api/embed", &json!({"texts":texts,"kind":"query"}))?;
         assert_eq!(status, 200);
+        assert_eq!(json["model"], model);
+        assert_eq!(json["dim"], dim);
         let expected: Vec<Vec<f32>> = serde_json::from_value(json["embeddings"].clone())?;
+        if model == app::RETRIEVAL_MODEL {
+            // First eight coordinates for "Café δ" from Model2Vec 0.11.0.
+            let reference = [
+                0.05247228,
+                -0.06848302,
+                -0.02888149,
+                -0.00357112,
+                0.00238097,
+                0.02745199,
+                -0.07888311,
+                0.00739890,
+            ];
+            for (actual, target) in expected[0].iter().zip(reference) {
+                assert!((actual - target).abs() < 1e-6);
+            }
+        }
         let mut wire = vec![];
         for (text, row) in texts.iter().zip(expected) {
             let (status, single) =
@@ -282,6 +317,152 @@ fn batch_embeddings_preserve_order_and_wire_bits() -> Result<()> {
             &json!({"texts":["sample"],"format":"unknown"}),
         )?;
         assert_eq!(status, 422);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires curl"]
+fn retrieval_model_rejects_repository_operations_before_accessing_the_database() -> Result<()> {
+    let server = Server::embeddings(app::RETRIEVAL_MODEL)?;
+    for route in ["/api/search", "/api/context"] {
+        let (status, _) = server.post(route, &json!({"query":"find a note"}))?;
+        assert_eq!(status, 422);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned base and retrieval model assets"]
+fn equally_wide_model_assets_cannot_be_swapped() -> Result<()> {
+    for (selected, actual) in [(BASE, app::RETRIEVAL_MODEL), (app::RETRIEVAL_MODEL, BASE)] {
+        let directory = app::search_model_dir(actual)?;
+        let error = app::SearchModel::load(selected, &directory)
+            .err()
+            .context("swapped model loaded")?;
+        assert!(error.to_string().contains(app::RETRIEVAL_MODEL));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires curl and the pinned base model"]
+fn chunk_rejects_an_oversized_response_and_continues_serving() -> Result<()> {
+    let server = Server::embeddings(BASE)?;
+    let source = format!("# {}\n{}", "a".repeat(16 * 1024), "word\n".repeat(1024));
+    let (status, _) = server.post(
+        "/api/chunk",
+        &json!({"text":source, "path":"note.md", "max_tokens":1}),
+    )?;
+    assert_eq!(status, 413);
+    let (status, response) = server.post("/api/chunk", &json!({"text":"hello"}))?;
+    assert_eq!(status, 200);
+    assert_eq!(response["chunks"][0]["text"], "hello");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires curl and the pinned base model"]
+fn chunk_readme_round_trips_source_with_postgres_offline() -> Result<()> {
+    let server = Server::embeddings(BASE)?;
+    let source =
+        fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))?;
+    let tokenizer = app::SearchModel::load(BASE, &app::search_model_dir(BASE)?)?;
+    let (status, response) = server.post(
+        "/api/chunk",
+        &json!({
+            "text": source, "path": "never-read/README.md", "max_tokens": 250
+        }),
+    )?;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["model"], BASE);
+    let chunks = response["chunks"].as_array().context("missing chunks")?;
+    let mut cursor = 0;
+    for chunk in chunks {
+        let start = chunk["start_byte"].as_u64().context("start_byte")? as usize;
+        let end = chunk["end_byte"].as_u64().context("end_byte")? as usize;
+        let text = chunk["text"].as_str().context("chunk text")?;
+        assert!(start >= cursor && end > start);
+        assert!(source[cursor..start].trim().is_empty());
+        assert_eq!(source.get(start..end), Some(text));
+        let tokens = tokenizer.tokens(text)?;
+        assert_eq!(chunk["tokens"], tokens);
+        assert!(tokens <= 250);
+        let line_at = |offset: usize| {
+            source.as_bytes()[..offset]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                + 1
+        };
+        assert_eq!(chunk["start_line"], line_at(start));
+        assert_eq!(chunk["end_line"], line_at(end - 1));
+        cursor = end;
+    }
+    assert!(source[cursor..].trim().is_empty());
+    let packed = chunks
+        .iter()
+        .find(|c| {
+            c["text"]
+                .as_str()
+                .unwrap()
+                .contains("returned packed float32 vectors")
+        })
+        .context("packed float32 passage")?;
+    assert_eq!(packed["symbol"], "Get embeddings for your app");
+    eprintln!(
+        "README: {} chunks, packed vectors at bytes {}..{}, lines {}–{}, {} tokens",
+        chunks.len(),
+        packed["start_byte"],
+        packed["end_byte"],
+        packed["start_line"],
+        packed["end_line"],
+        packed["tokens"]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires curl and the pinned retrieval model"]
+fn chunk_accepts_inline_code_and_plain_text_on_the_retrieval_model() -> Result<()> {
+    let server = Server::embeddings(app::RETRIEVAL_MODEL)?;
+    let source = "  fn first() {} fn second() {}\r\n";
+    let (status, result) =
+        server.post("/api/chunk", &json!({"path":"unused.rs", "text":source}))?;
+    assert_eq!(status, 200);
+    let chunks = result["chunks"].as_array().context("missing chunks")?;
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[1]["symbol"], "second");
+    assert_eq!(chunks[1]["start_byte"], source.find("fn second").unwrap());
+    assert_eq!(chunks[1]["start_line"], 1);
+
+    let repeated = "猫\r\n猫";
+    let (status, result) = server.post("/api/chunk", &json!({"text":repeated,"max_tokens":1}))?;
+    assert_eq!(status, 200, "{result}");
+    let chunks = result["chunks"].as_array().context("missing chunks")?;
+    assert_eq!(chunks.len(), 2);
+    let mut previous_end = 0;
+    for chunk in chunks {
+        let start = chunk["start_byte"].as_u64().context("missing start byte")? as usize;
+        let end = chunk["end_byte"].as_u64().context("missing end byte")? as usize;
+        assert!(repeated[previous_end..start].trim().is_empty());
+        let excerpt = &repeated[start..end];
+        assert_eq!(chunk["text"], excerpt);
+        assert_eq!(excerpt.trim(), "猫");
+        assert_eq!(chunk["tokens"], 1);
+        assert_eq!(chunk["symbol"], "");
+        previous_end = end;
+    }
+    assert_eq!(previous_end, repeated.len());
+    let (status, blank) = server.post("/api/chunk", &json!({"text":" \r\n "}))?;
+    assert_eq!(status, 200, "{blank}");
+    assert_eq!(blank["chunks"], json!([]));
+    for invalid in [
+        json!({"text":"text","max_tokens":0}),
+        json!({"text":"text","max_tokens":-1}),
+        json!({"path":"README.md"}),
+    ] {
+        assert_eq!(server.post("/api/chunk", &invalid)?.0, 422);
     }
     Ok(())
 }

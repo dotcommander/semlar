@@ -44,7 +44,7 @@ pub use retrieval::{
     ContextResult, ContextSource, Hit, PassageKind, Ranking, SearchIndex, SearchOptions,
     SearchResult,
 };
-pub use search_model::{CODE_MODEL, SearchModel, search_model_dir};
+pub use search_model::{CODE_MODEL, RETRIEVAL_MODEL, SearchModel, search_model_dir};
 
 pub const MODEL: &str = "potion-base-32M";
 pub const DIM: usize = 512;

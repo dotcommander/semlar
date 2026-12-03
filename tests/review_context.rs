@@ -36,6 +36,39 @@ fn review(fixture: &Fixture, patch: &str, root: Option<&Path>, budget: usize) ->
 
 #[test]
 #[ignore = "requires PostgreSQL and pinned model assets"]
+fn switching_files_validates_each_hunk_against_its_own_content() -> Result<()> {
+    let (fixture, root) = setup()?;
+    let patch = concat!(
+        "--- a/worker.rs\n+++ b/worker.rs\n@@ -2 +2 @@\n-old\n+    let new_value = 2;\n",
+        "--- a/worker_test.rs\n+++ b/worker_test.rs\n@@ -2 +2 @@\n-old\n+    let new_value = 2;\n",
+        "--- a/worker.rs\n+++ b/worker.rs\n@@ -4 +4 @@\n-old\n+fn dispatch() { publish_job(); }\n",
+    );
+    let result = review(&fixture, patch, Some(&root), 4000)?;
+    let unmatched = array(&result, "unmatched_hunks");
+    assert_eq!(unmatched.len(), 1);
+    assert_eq!(unmatched[0]["path"], "worker_test.rs");
+    assert!(
+        unmatched[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("index/diff mismatch")
+    );
+    for symbol in ["publish_job", "dispatch"] {
+        assert!(array(&result, "sources").iter().any(|source| {
+            source["symbol"] == symbol
+                && array(source, "reasons").iter().any(|reason| {
+                    reason
+                        .as_str()
+                        .unwrap()
+                        .starts_with("changed new-side line")
+                })
+        }));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned model assets"]
 fn changed_declarations_direct_tests_and_mentions_have_same_root_citations() -> Result<()> {
     let (fixture, root) = setup()?;
     let result = review(&fixture, PATCH, Some(&root), 4000)?;

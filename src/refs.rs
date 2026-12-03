@@ -76,48 +76,69 @@ pub async fn refs(model: &str, literal: &str, limit: usize) -> Result<References
         "limit must be between 1 and 1000"
     );
     let mut tx = evidence::snapshot().await?;
-    let rows = evidence::rows(&mut tx, model,
-        "SELECT id,path,kind,start_line,end_line,text FROM {passages} WHERE strpos(text,$1)>0 ORDER BY kind,path,start_line,end_line,id",
-        &[literal.into()]).await?;
+    let mut batches = evidence::RowBatches::open(
+        &mut tx,
+        model,
+        "SELECT id,path,kind,start_line,end_line,text,
+                count(*) OVER (PARTITION BY kind ORDER BY path,start_line,end_line,id
+                               ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) - 1 AS remaining
+         FROM {passages} WHERE strpos(text,$1)>0
+         ORDER BY kind,path,start_line,end_line,id",
+        &[literal.into()],
+    )
+    .await?;
     let mut groups = BTreeMap::<String, ReferenceGroup>::new();
     let mut seen = std::collections::HashSet::new();
-    for row in rows {
-        let kind: String = row.try_get(2)?;
-        if groups.get(&kind).is_some_and(|g| g.truncated) {
-            continue;
+    loop {
+        let rows = batches.next(&mut tx).await?;
+        if rows.is_empty() {
+            break;
         }
-        let path: String = row.try_get(1)?;
-        let start = evidence::number(&row, 3)?;
-        let text: String = row.try_get(5)?;
-        let mut handle = None;
-        for (offset, line) in text.lines().enumerate() {
-            if !exact(line, literal) {
+        // Only the final kind in this batch can have unread rows in the cursor.
+        let last = rows.last().expect("nonempty batch");
+        let final_kind: String = last.try_get(2)?;
+        let remaining: i64 = last.try_get("remaining")?;
+        for row in rows {
+            let kind: String = row.try_get(2)?;
+            if groups.get(&kind).is_some_and(|g| g.truncated) {
                 continue;
             }
-            let number = start + offset;
-            if !seen.insert((kind.clone(), path.clone(), number)) {
-                continue;
+            let path: String = row.try_get(1)?;
+            let start = evidence::number(&row, 3)?;
+            let text: String = row.try_get(5)?;
+            let mut handle = None;
+            for (offset, line) in text.lines().enumerate() {
+                if !exact(line, literal) {
+                    continue;
+                }
+                let number = start + offset;
+                if !seen.insert((kind.clone(), path.clone(), number)) {
+                    continue;
+                }
+                let group = groups.entry(kind.clone()).or_default();
+                if group.lines.len() == limit {
+                    group.truncated = true;
+                    break;
+                }
+                if handle.is_none() {
+                    handle = Some(evidence::handle(
+                        row.try_get(0)?,
+                        &path,
+                        start,
+                        evidence::number(&row, 4)?,
+                        &text,
+                    ));
+                }
+                group.lines.push(Reference {
+                    handle: handle.clone().unwrap(),
+                    path: path.clone(),
+                    line: number,
+                    text: line.to_owned(),
+                });
             }
-            let group = groups.entry(kind.clone()).or_default();
-            if group.lines.len() == limit {
-                group.truncated = true;
-                break;
-            }
-            if handle.is_none() {
-                handle = Some(evidence::handle(
-                    row.try_get(0)?,
-                    &path,
-                    start,
-                    evidence::number(&row, 4)?,
-                    &text,
-                ));
-            }
-            group.lines.push(Reference {
-                handle: handle.clone().unwrap(),
-                path: path.clone(),
-                line: number,
-                text: line.to_owned(),
-            });
+        }
+        if remaining > 0 && groups.get(&final_kind).is_some_and(|group| group.truncated) {
+            batches.skip(&mut tx, remaining).await?;
         }
     }
     tx.commit().await?;

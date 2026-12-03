@@ -80,7 +80,7 @@ async fn index(
     #[arg(long)] json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
-    let model = encoder.load().await?;
+    let model = encoder.load_indexed().await?;
     let stats = store::refresh(&roots, &model).await?;
     if json {
         emit_json(&stats)?;
@@ -106,7 +106,7 @@ async fn search(
     #[command(flatten)] args: QueryArgs,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
-    let index = SearchIndex::new(encoder.name())?;
+    let index = SearchIndex::new(encoder.indexed_name()?)?;
     if stdin {
         loop {
             let mut line = String::new();
@@ -161,8 +161,8 @@ async fn context(
     #[command(flatten)] args: QueryArgs,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
-    let model = encoder.load().await?;
-    let result = SearchIndex::new(encoder.name())?
+    let model = encoder.load_indexed().await?;
+    let result = SearchIndex::new(model.name())?
         .context_with_options(
             &query,
             budget,
@@ -188,7 +188,7 @@ async fn get(
     #[arg(long)] json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
-    let result = crate::evidence::get(encoder.name(), &handle, context_lines).await?;
+    let result = crate::evidence::get(encoder.indexed_name()?, &handle, context_lines).await?;
     if json {
         emit_json(&result)?;
     } else {
@@ -212,7 +212,7 @@ async fn outline(
     #[arg(long)] json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
-    let result = crate::evidence::outline(encoder.name(), &handle).await?;
+    let result = crate::evidence::outline(encoder.indexed_name()?, &handle).await?;
     if json {
         emit_json(&result)?;
     } else {
@@ -248,7 +248,7 @@ async fn refs(
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     emit(
-        &crate::refs::refs(encoder.name(), &literal, limit).await?,
+        &crate::refs::refs(encoder.indexed_name()?, &literal, limit).await?,
         json,
     )?;
     Ok(())
@@ -264,7 +264,7 @@ async fn analog(
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     emit(
-        &crate::analog::analog(encoder.name(), &handle, &root, limit).await?,
+        &crate::analog::analog(encoder.indexed_name()?, &handle, &root, limit).await?,
         json,
     )?;
     Ok(())
@@ -283,7 +283,7 @@ async fn trace(
         None => diagnostic_tail()?,
     };
     emit(
-        &crate::trace::trace(encoder.name(), &diagnostic, limit).await?,
+        &crate::trace::trace(encoder.indexed_name()?, &diagnostic, limit).await?,
         json,
     )?;
     Ok(())
@@ -304,7 +304,7 @@ async fn review_context(
         .take(MAX_PATCH + 1)
         .read_to_string(&mut patch)?;
     crate::require!(patch.len() as u64 <= MAX_PATCH, "diff exceeds 8 MiB");
-    let model = encoder.load().await?;
+    let model = encoder.load_indexed().await?;
     let result =
         crate::review_context::review_context(&patch, root.as_deref(), budget, &model).await?;
     if json {
@@ -327,7 +327,7 @@ async fn relocate(
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     emit(
-        &crate::relocate::relocate(encoder.name(), &handle, limit).await?,
+        &crate::relocate::relocate(encoder.indexed_name()?, &handle, limit).await?,
         json,
     )?;
     Ok(())

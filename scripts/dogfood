@@ -1,0 +1,14 @@
+#!/bin/sh
+# Exercise the local checkout through the CLI, from lookup to multi-file review.
+set -eu
+cd "$(dirname "$0")/.."
+
+stage() {
+    printf '\n%s\n' "$1"
+    cargo test --locked --test self_repo "$2" -- --ignored --exact --nocapture
+}
+
+stage '1. Look up a constant, find a behavior, then trace a live error to its caller' navigate_semlar_from_lookup_to_failure_and_caller
+stage '2. Explain an edited citation from five search results and one follow-up' investigate_an_edited_citation
+stage '3. Check command intent, scope, ambiguity, and pagination' named_command_controls_and_pages
+stage '4. Review a real patch, then follow its citation to both batch callers' review_parallel_encoding_change_and_find_its_callers

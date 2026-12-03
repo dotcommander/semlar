@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    DIM, MAX_BATCH, MODEL, PassageKind, Ranking, SearchIndex, SearchOptions,
+    MAX_BATCH, PassageKind, Ranking, SearchIndex, SearchOptions,
     retrieval::{ContextResult, SearchResult},
     services::Encoder,
 };
@@ -14,13 +14,13 @@ pub fn health_route(route: &mut Router) {
 
 pub fn api(route: &mut Router) {
     route.post("/embed", embed);
+    route.post("/chunk", chunk);
     route.post("/search", search);
     route.post("/context", context);
 }
 
 async fn health(encoder: Inject<Encoder>) -> Json<Value> {
-    let dim = if encoder.name() == MODEL { DIM } else { 256 };
-    Json(json!({ "status": "ok", "model": encoder.name(), "dim": dim }))
+    Json(json!({ "status": "ok", "model": encoder.name(), "dim": encoder.dimensions() }))
 }
 
 #[derive(Deserialize, laravel::validation::Validate)]
@@ -82,6 +82,58 @@ async fn embed(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Re
         embeddings,
     })
     .into_response())
+}
+
+#[derive(Deserialize)]
+struct ChunkRequest {
+    text: String,
+    path: Option<std::path::PathBuf>,
+    max_tokens: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct ChunkResponse {
+    model: &'static str,
+    chunks: Vec<crate::passages::Passage>,
+}
+
+async fn chunk(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Json<ChunkResponse>> {
+    // Preserve the original document bytes for offsets, including outer whitespace.
+    let input: ChunkRequest = serde_json::from_slice(request.content().or_abort(400)?)
+        .map_err(|error| laravel::Error::new(if error.is_data() { 422 } else { 400 }, error))?;
+    let max_tokens = input.max_tokens.unwrap_or(250);
+    if max_tokens == 0 {
+        laravel::abort!(422, "max_tokens must be positive");
+    }
+    let envelope_bytes = serde_json::to_vec(&ChunkResponse {
+        model: encoder.name(),
+        chunks: Vec::new(),
+    })?
+    .len();
+    let model = encoder.load().await?;
+    let chunks = tokio::task::spawn_blocking(move || {
+        let path = input
+            .path
+            .as_deref()
+            .unwrap_or(std::path::Path::new("document.txt"));
+        crate::passages::extract_for_response(path, &input.text, max_tokens, envelope_bytes, &|s| {
+            model.tokens(s)
+        })
+    })
+    .await?
+    .map_err(|error| {
+        if error.is::<crate::passages::ChunkResponseTooLarge>() {
+            laravel::Error::new(413, error)
+        } else if error.is::<crate::passages::TokenBudgetTooSmall>() {
+            laravel::Error::new(422, error)
+        } else {
+            error.into()
+        }
+    })?;
+    Ok(Json(ChunkResponse {
+        model: encoder.name(),
+        chunks,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -156,7 +208,7 @@ impl QueryRequest {
 
 async fn search(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Json<SearchResult>> {
     let query = QueryRequest::from_request(&request)?;
-    let result = SearchIndex::new(encoder.name())?
+    let result = SearchIndex::new(encoder.indexed_name()?)?
         .search_with_options(
             &query.query,
             query.limit,
@@ -172,8 +224,8 @@ async fn context(
     request: Request,
 ) -> laravel::Result<Json<ContextResult>> {
     let query = QueryRequest::from_request(&request)?;
-    let model = encoder.load().await?;
-    let result = SearchIndex::new(encoder.name())?
+    let model = encoder.load_indexed().await?;
+    let result = SearchIndex::new(model.name())?
         .context_with_options(
             &query.query,
             query.budget,

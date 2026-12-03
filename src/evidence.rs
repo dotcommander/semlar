@@ -253,6 +253,52 @@ pub(crate) async fn rows(
     Ok(query.select().await?)
 }
 
+/// A transaction-local cursor bounds client-side passage storage. Callers consume
+/// one cursor per snapshot; commit or rollback also closes it on every exit path.
+pub(crate) struct RowBatches;
+
+pub(crate) const ROW_BATCH_SIZE: usize = 128;
+
+impl RowBatches {
+    pub(crate) async fn open(
+        tx: &mut AnyTransaction<'_>,
+        model: &str,
+        sql: &str,
+        bindings: &[Value<'_>],
+    ) -> Result<Self> {
+        let table = store::passage_table(model)?;
+        let sql = format!(
+            "DECLARE semlar_evidence_rows NO SCROLL CURSOR FOR {}",
+            sql.replace("{passages}", table)
+        );
+        let mut query = tx.query(AssertSqlSafe(sql));
+        for binding in bindings {
+            query = query.bind(binding.clone());
+        }
+        query.statement().await?;
+        Ok(Self)
+    }
+
+    /// Advance within the ordered result without sending those rows to the client.
+    pub(crate) async fn skip(&mut self, tx: &mut AnyTransaction<'_>, count: i64) -> Result<()> {
+        tx.query(AssertSqlSafe(format!(
+            "MOVE FORWARD {count} FROM semlar_evidence_rows"
+        )))
+        .statement()
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn next(&mut self, tx: &mut AnyTransaction<'_>) -> Result<Vec<AnyRow>> {
+        Ok(tx
+            .query(AssertSqlSafe(format!(
+                "FETCH FORWARD {ROW_BATCH_SIZE} FROM semlar_evidence_rows"
+            )))
+            .select()
+            .await?)
+    }
+}
+
 pub(crate) fn number(row: &AnyRow, index: usize) -> Result<usize> {
     let value: i64 = row.try_get(index)?;
     Ok(usize::try_from(value).context("invalid indexed source line")?)

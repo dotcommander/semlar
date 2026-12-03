@@ -6,6 +6,44 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[tokio::test]
+#[ignore = "requires the pinned base model"]
+async fn refresh_rejects_different_assets_for_the_same_model_before_database_access() -> Result<()>
+{
+    let installed = app::search_model_dir(BASE)?;
+    let variant = tempfile::tempdir()?;
+    for asset in ["tokenizer.json", "model.safetensors"] {
+        let source = installed.join(asset);
+        let target = variant.path().join(asset);
+        if fs::hard_link(&source, &target).is_err() {
+            fs::copy(source, target)?;
+        }
+    }
+    let mut config = fs::read(installed.join("config.json"))?;
+    config.push(b'\n');
+    fs::write(variant.path().join("config.json"), config)?;
+    let supplied = app::SearchModel::load(BASE, variant.path())?;
+    let mut env = laravel::config::Env::default();
+    env.set(vec![
+        ("SEMLAR_MODEL".into(), BASE.into()),
+        ("SEMLAR_MODEL_DIR".into(), installed.display().to_string()),
+        (
+            "DATABASE_URL".into(),
+            "postgresql://127.0.0.1:1/unused".into(),
+        ),
+    ]);
+    let application = app::configure().replace_env(env).create();
+    let error = application
+        .scope(async || app::store::refresh(&[], &supplied).await)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("refresh model differs"),
+        "{error}"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires PostgreSQL and both pinned model assets"]
 fn refresh_reuses_unchanged_embeddings_and_preserves_other_model_generations() -> Result<()> {
@@ -36,6 +74,45 @@ fn refresh_reuses_unchanged_embeddings_and_preserves_other_model_generations() -
     assert_eq!(
         fixture.json(CODE, &["get", handle(&code), "--json"])?["text"],
         code["text"]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn mixed_refresh_counts_unchanged_batches_and_retires_only_deleted_files() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("mixed")?;
+    for i in 0..257 {
+        fs::write(
+            root.join(format!("keep{i}.rs")),
+            format!("fn keep{i}() {{}}\n"),
+        )?;
+    }
+    fs::write(root.join("empty.rs"), "")?;
+    fs::write(root.join("edit.rs"), "fn before_edit() {}\n")?;
+    fs::write(root.join("gone.rs"), "fn removed() {}\n")?;
+    fixture.index(BASE, &[&root])?;
+    let stable_ids =
+        || fixture.sql("SELECT id,symbol FROM base_passages WHERE symbol LIKE 'keep%' ORDER BY id");
+    let before = stable_ids()?;
+    let stable = fixture.hit(BASE, "keep256")?;
+    fs::write(root.join("edit.rs"), "fn after_edit() {}\n")?;
+    fs::remove_file(root.join("gone.rs"))?;
+    let mixed = fixture.index(BASE, &[&root])?;
+    assert_eq!(mixed["unchanged_files"], 258);
+    assert_eq!(mixed["changed_files"], 1);
+    assert_eq!(mixed["deleted_files"], 1);
+    assert_eq!(mixed["new_embeddings"], 1);
+    assert_eq!(mixed["reused_embeddings"], 257);
+    assert_eq!(mixed["passages"], 258);
+    assert_eq!(mixed["total_passages"], 258);
+    assert_eq!(mixed["total_files"], 259);
+    assert_eq!(stable_ids()?, before);
+    assert_citation(&fixture, BASE, &stable)?;
+    assert_eq!(
+        fixture.sql("SELECT symbol FROM passage_history ORDER BY symbol")?,
+        "before_edit\nremoved"
     );
     Ok(())
 }

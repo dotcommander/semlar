@@ -13,9 +13,73 @@ pub(crate) struct Passage {
     pub signature: String,
     pub declaration_line: usize,
     pub calls: Vec<String>,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub tokens: usize,
     pub start_line: usize,
     pub end_line: usize,
     pub text: String,
+}
+
+// Shared by serialization and pre-allocation response accounting, so escaping,
+// field names and numeric metadata cannot drift between the two paths.
+#[derive(serde::Serialize)]
+struct PassageFields<'a> {
+    symbol: &'a str,
+    start_byte: usize,
+    end_byte: usize,
+    tokens: usize,
+    start_line: usize,
+    end_line: usize,
+    text: &'a str,
+}
+
+impl serde::Serialize for Passage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(
+            &PassageFields {
+                symbol: &self.symbol,
+                start_byte: self.start_byte,
+                end_byte: self.end_byte,
+                tokens: self.tokens,
+                start_line: self.start_line,
+                end_line: self.end_line,
+                text: &self.text,
+            },
+            serializer,
+        )
+    }
+}
+
+pub(crate) const MAX_CHUNK_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct ChunkResponseTooLarge;
+
+impl std::fmt::Display for ChunkResponseTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("chunk response exceeds the 8 MiB limit")
+    }
+}
+
+impl std::error::Error for ChunkResponseTooLarge {}
+
+struct ResponseBudget {
+    remaining: usize,
+}
+
+impl std::io::Write for ResponseBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.remaining {
+            return Err(std::io::Error::other(ChunkResponseTooLarge));
+        }
+        self.remaining -= bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) fn supported(path: &Path) -> bool {
@@ -67,6 +131,55 @@ pub(crate) fn extract(
     text: &str,
     tokens: &impl Fn(&str) -> Result<usize>,
 ) -> Result<Vec<Passage>> {
+    extract_with_budget(path, text, CONTENT_TOKENS, tokens)
+}
+
+#[derive(Debug)]
+pub(crate) struct TokenBudgetTooSmall;
+
+impl std::fmt::Display for TokenBudgetTooSmall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("one source character exceeds the requested token budget")
+    }
+}
+
+impl std::error::Error for TokenBudgetTooSmall {}
+
+pub(crate) fn extract_with_budget(
+    path: &Path,
+    text: &str,
+    max_tokens: usize,
+    tokens: &impl Fn(&str) -> Result<usize>,
+) -> Result<Vec<Passage>> {
+    extract_inner(path, text, max_tokens, tokens, None)
+}
+
+pub(crate) fn extract_for_response(
+    path: &Path,
+    text: &str,
+    max_tokens: usize,
+    envelope_bytes: usize,
+    tokens: &impl Fn(&str) -> Result<usize>,
+) -> Result<Vec<Passage>> {
+    let remaining = MAX_CHUNK_RESPONSE_BYTES
+        .checked_sub(envelope_bytes)
+        .ok_or(ChunkResponseTooLarge)?;
+    extract_inner(
+        path,
+        text,
+        max_tokens,
+        tokens,
+        Some(ResponseBudget { remaining }),
+    )
+}
+
+fn extract_inner(
+    path: &Path,
+    text: &str,
+    max_tokens: usize,
+    tokens: &impl Fn(&str) -> Result<usize>,
+    mut response_budget: Option<ResponseBudget>,
+) -> Result<Vec<Passage>> {
     let note = matches!(extension(path), "md" | "markdown" | "txt" | "rst" | "org");
     let mut spans = if matches!(extension(path), "md" | "markdown") {
         markdown_spans(text)
@@ -111,8 +224,10 @@ pub(crate) fn extract(
             note,
             test_file,
             &lines,
+            max_tokens,
             tokens,
             &mut passages,
+            &mut response_budget,
         )?;
         append_chunks(
             text,
@@ -122,8 +237,10 @@ pub(crate) fn extract(
             note,
             test_file || span.test,
             &lines,
+            max_tokens,
             tokens,
             &mut passages,
+            &mut response_budget,
         )?;
         cursor = span.end;
     }
@@ -135,8 +252,10 @@ pub(crate) fn extract(
         note,
         test_file,
         &lines,
+        max_tokens,
         tokens,
         &mut passages,
+        &mut response_budget,
     )?;
     Ok(passages)
 }
@@ -384,8 +503,10 @@ fn append_chunks(
     note: bool,
     test: bool,
     lines: &[usize],
+    max_tokens: usize,
     tokens: &impl Fn(&str) -> Result<usize>,
     output: &mut Vec<Passage>,
+    response_budget: &mut Option<ResponseBudget>,
 ) -> Result<()> {
     while start < end {
         let mut cut = if end - start <= CHUNK_BYTES {
@@ -393,28 +514,62 @@ fn append_chunks(
         } else {
             boundary(source, start, start + CHUNK_BYTES)
         };
-        while tokens(&source[start..cut])? > CONTENT_TOKENS {
+        let token_count = loop {
+            let candidate = &source[start..cut];
+            if candidate.trim().is_empty() {
+                break 0;
+            }
+            let count = tokens(candidate)?;
+            if count <= max_tokens {
+                break count;
+            }
             ensure!(
-                source[start..cut].chars().count() > 1,
-                "one source character exceeds passage token budget"
+                source[start..cut].chars().nth(1).is_some(),
+                TokenBudgetTooSmall
             );
             cut = boundary(source, start, start + (cut - start) / 2);
-        }
+        };
         let excerpt = &source[start..cut];
         if !excerpt.trim().is_empty() {
+            let fields = PassageFields {
+                symbol: span.map_or("", |span| span.symbol.as_str()),
+                start_byte: start,
+                end_byte: cut,
+                tokens: token_count,
+                start_line: lines.partition_point(|&line| line <= start),
+                end_line: lines.partition_point(|&line| line < cut),
+                text: excerpt,
+            };
+            let indexing = response_budget.is_none();
+            if let Some(budget) = response_budget.as_mut() {
+                // The envelope already includes both array brackets; later
+                // elements add one comma. Reject before allocating any labels.
+                if !output.is_empty() {
+                    std::io::Write::write_all(budget, b",").map_err(|_| ChunkResponseTooLarge)?;
+                }
+                serde_json::to_writer(budget, &fields).map_err(|_| ChunkResponseTooLarge)?;
+            }
             output.push(Passage {
                 symbol: span.map_or_else(String::new, |span| span.symbol.clone()),
-                signature: span.map_or_else(String::new, |span| span.signature.clone()),
+                signature: if indexing {
+                    span.map_or_else(String::new, |span| span.signature.clone())
+                } else {
+                    String::new()
+                },
                 declaration_line: span.map_or(0, |span| span.declaration_line),
-                calls: span.map_or_else(Vec::new, |span| {
-                    span.calls
-                        .iter()
-                        .filter(|(offset, _)| *offset >= start && *offset < cut)
-                        .map(|(_, name)| name.clone())
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect()
-                }),
+                calls: if indexing {
+                    span.map_or_else(Vec::new, |span| {
+                        span.calls
+                            .iter()
+                            .filter(|(offset, _)| *offset >= start && *offset < cut)
+                            .map(|(_, name)| name.clone())
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect()
+                    })
+                } else {
+                    Vec::new()
+                },
                 kind: if note {
                     "note"
                 } else if test {
@@ -423,8 +578,11 @@ fn append_chunks(
                     "code"
                 }
                 .into(),
-                start_line: lines.partition_point(|&line| line <= start),
-                end_line: lines.partition_point(|&line| line < cut),
+                start_byte: start,
+                end_byte: cut,
+                tokens: token_count,
+                start_line: fields.start_line,
+                end_line: fields.end_line,
                 text: excerpt.to_owned(),
             });
         }
@@ -456,6 +614,49 @@ mod tests {
 
     fn count(s: &str) -> Result<usize> {
         Ok(s.chars().count())
+    }
+
+    #[test]
+    fn response_budget_counts_exact_json_bytes_before_allocating_chunks() {
+        let text = "# quoted \"heading\"\n\t\u{1}猫\\more\n";
+        let path = Path::new("notes.md");
+        let expected = extract_with_budget(path, text, 2, &count).unwrap();
+        // Array brackets are part of the envelope; commas are part of extraction.
+        let payload_bytes = serde_json::to_vec(&expected).unwrap().len() - 2;
+        let envelope_bytes = MAX_CHUNK_RESPONSE_BYTES - payload_bytes;
+        let actual = extract_for_response(path, text, 2, envelope_bytes, &count).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        let error = extract_for_response(path, text, 2, envelope_bytes + 1, &count).unwrap_err();
+        assert!(error.is::<ChunkResponseTooLarge>());
+    }
+
+    #[test]
+    fn response_budget_rejects_repeated_long_markdown_labels() {
+        // A small input can amplify into tens of MiB with one-character chunks.
+        let text = format!("# {}\n{}", "\"".repeat(4096), "x".repeat(4096));
+        let error = extract_for_response(Path::new("notes.md"), &text, 1, 64, &count).unwrap_err();
+        assert!(error.is::<ChunkResponseTooLarge>());
+    }
+
+    #[test]
+    fn response_chunks_do_not_copy_hidden_index_metadata() {
+        let text = "fn caller() { first(); second(); }";
+        let path = Path::new("source.rs");
+        let http = extract_for_response(path, text, 4, 64, &count).unwrap();
+        assert!(
+            http.iter()
+                .all(|p| p.signature.is_empty() && p.calls.is_empty())
+        );
+        let indexed = extract_with_budget(path, text, 4, &count).unwrap();
+        assert!(indexed.iter().any(|p| !p.signature.is_empty()));
+        assert!(indexed.iter().any(|p| !p.calls.is_empty()));
+        assert_eq!(
+            serde_json::to_value(http).unwrap(),
+            serde_json::to_value(indexed).unwrap()
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Set up Semlar
 
-You need Rust 1.99 or later, Cargo, a C/C++ toolchain, Python 3, curl, and a running PostgreSQL server with pgvector installed.
+You need Rust 1.99 or later, Cargo, a C/C++ toolchain, Python 3, and curl. Repo search also requires PostgreSQL with pgvector.
 
 ## Build the CLI and prepare the model
 
@@ -13,6 +13,19 @@ export PATH="$PWD/target/release:$PATH"
 ```
 
 The script verifies the downloaded files against pinned checksums. To use files you already have, pass `--source /path/to/assets`.
+
+For local embeddings, you can now [start the server and embed a batch](../README.md#get-embeddings-for-your-app).
+
+## Use the retrieval model for app embeddings
+
+To match English queries to documents, install the retrieval-tuned model and start the embedding server with it selected.
+
+```sh
+./scripts/setup-model --model potion-retrieval-32M
+SEMLAR_MODEL=potion-retrieval-32M SERVER_HOST=127.0.0.1 SERVER_PORT=8787 semlar
+```
+
+`GET /health` identifies the selected model. `POST /api/embed` returns 512-dimensional vectors as JSON or packed float32. Embed documents and queries with the same model. If you switch from the base model, regenerate stored vectors even though their dimensions match. Repo indexing and search use the base or code model. [Compare latency and retrieval quality](../BENCHMARK.md#fast-embeddings-for-local-apps)
 
 ## Create the database
 

@@ -253,7 +253,7 @@ impl SearchIndex {
                 .await?;
             if mode != Ranking::Lexical {
                 let encoder = laravel::resolve::<crate::services::Encoder>().await?;
-                let model = encoder.load().await?;
+                let model = encoder.load_indexed().await?;
                 let indexed = crate::store::metadata(&self.model_name, "model_identity").await?;
                 require!(
                     indexed.as_deref() == Some(model.identity()),

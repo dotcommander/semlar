@@ -1,6 +1,30 @@
 <h1 align="center"><img src="docs/assets/semlar-logo.png" width="520" alt="Semlar"></h1>
 
-**Ask a question about a local repo and jump to the lines that answer it.** Use Semlar when you know the behavior you're looking for but don't know the filename or function name.
+**Fast local embeddings for your apps. Cited code search for your repos.** Run one Semlar process and any app or script on your machine can turn text into vectors over HTTP. For code search, ask a question in your own words and jump to the lines that answer it.
+
+## Get embeddings for your app
+
+After [installing Semlar and downloading the model](#set-up-once), start the server. The embedding endpoint works without PostgreSQL or a repo index.
+
+```sh
+SERVER_HOST=127.0.0.1 SERVER_PORT=8787 semlar
+```
+
+From another terminal, embed two texts in one request.
+
+```sh
+curl -fsS http://127.0.0.1:8787/api/embed \
+  -H 'Content-Type: application/json' \
+  -d '{"texts":["retry a failed job","resume an interrupted task"]}'
+```
+
+The default model returns one 512-dimensional vector per text in input order. Use the vectors to find similar notes, group related stories, or rank search results in your own app.
+
+Send up to 256 texts per request. In the local HTTP benchmark, the warm default model returned packed float32 vectors in **0.20 ms for one text** and **2.91 ms for 256 texts** (medians). [Batch benchmark and methodology](BENCHMARK.md#batch-embedding-throughput) · [Request packed vectors](docs/http.md#read-packed-float32-vectors)
+
+For apps that match questions to documents, try the retrieval-tuned `potion-retrieval-32M` on the same endpoint. [Select the retrieval model](docs/setup.md#use-the-retrieval-model-for-app-embeddings)
+
+To split a document before embedding it, send its text to `POST /api/chunk`. Each passage includes its token count and exact source location. [Chunk a document](docs/http.md#chunk-a-document)
 
 ## Run your first search
 
@@ -12,7 +36,7 @@ semlar search 'When do we encode texts in parallel?' --kind code --limit 1
 ```
 
 ```text
-src/search_model.rs:108-122 [code] ordered_batch  sem1-521-…
+src/search_model.rs:152-166 [code] ordered_batch  sem1-521-…
     …
     if texts.len() < 8 {
         return texts.iter().map(|text| encode(text)).collect();
@@ -44,7 +68,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ./scripts/setup-model
 ```
 
-Create a local database for the index. These commands use your PostgreSQL login.
+For embeddings, you can now [start the server](#get-embeddings-for-your-app). For repo search, create a local database for the index. These commands use your PostgreSQL login.
 
 ```sh
 createdb semlar
@@ -79,7 +103,7 @@ semlar trace 'cannot embed empty text'
 ```
 
 ```text
-src/search_model.rs:98  literal message
+src/search_model.rs:142  literal message
   Matched "cannot embed empty text"
   sem1-519-…
 …
@@ -109,7 +133,7 @@ pub fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
     }
 ```
 
-The reviewer can see that `embed_batch` delegates to `ordered_batch` and follow the citation to check the implementation. To try this example on a clean checkout, use `git diff v0.1.0 v0.2.0 -- src/search_model.rs` as the input to the same command.
+The reviewer can see that `embed_batch` delegates to `ordered_batch` and follow the citation to check the implementation. To reproduce this historical example, use `git diff v0.1.0 v0.2.0 -- src/search_model.rs` as input and index the source at `v0.2.0`.
 
 ## Go further
 

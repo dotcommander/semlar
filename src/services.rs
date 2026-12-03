@@ -1,40 +1,58 @@
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::OnceCell;
 
-use crate::{SearchModel, config::ModelSettings, search_model, search_model_dir};
+use crate::{SearchModel, config::ModelSettings, search_model::ModelKind, search_model_dir};
 
 /// One configured model per app. Exact evidence queries need only its name.
 pub(crate) struct Encoder {
-    name: String,
+    kind: ModelKind,
     directory: Option<PathBuf>,
     loaded: OnceCell<Arc<SearchModel>>,
 }
 
 impl Encoder {
     pub fn new(settings: &ModelSettings) -> laravel::Result<Self> {
-        search_model::check_name(&settings.name)?;
         Ok(Self {
-            name: settings.name.clone(),
+            kind: ModelKind::parse(&settings.name)?,
             directory: settings.directory.as_ref().map(PathBuf::from),
             loaded: OnceCell::new(),
         })
     }
 
-    pub fn name(&self) -> &str {
-        &self.name
+    pub fn name(&self) -> &'static str {
+        self.kind.name()
     }
 
-    pub async fn load(&self) -> laravel::Result<Arc<SearchModel>> {
+    pub fn dimensions(&self) -> usize {
+        self.kind.dimensions()
+    }
+
+    pub fn indexed_name(&self) -> laravel::Result<&'static str> {
+        if self.kind == ModelKind::Retrieval {
+            laravel::abort!(
+                422,
+                "potion-retrieval-32M supports /api/embed and /api/chunk. For indexed search select potion-base-32M or potion-code-16M-v2."
+            );
+        }
+        Ok(self.name())
+    }
+
+    pub async fn load_indexed(&self) -> laravel::Result<Arc<SearchModel>> {
+        self.indexed_name()?;
+        self.load().await
+    }
+
+    pub(crate) async fn load(&self) -> laravel::Result<Arc<SearchModel>> {
         let model = self
             .loaded
             .get_or_try_init(|| async {
-                let name = self.name.clone();
+                let name = self.name();
                 let directory = match self.directory.clone() {
                     Some(path) => path,
-                    None => search_model_dir(&name)?,
+                    None => search_model_dir(name)?,
                 };
                 let model =
-                    tokio::task::spawn_blocking(move || SearchModel::load(&name, &directory))
+                    tokio::task::spawn_blocking(move || SearchModel::load(name, &directory))
                         .await??;
                 Ok::<_, laravel::Error>(Arc::new(model))
             })

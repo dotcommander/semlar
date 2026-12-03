@@ -16,7 +16,7 @@ async fn impact(
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     super::emit(
-        &crate::impact::impact(encoder.name(), &handle, root.as_deref(), limit).await?,
+        &crate::impact::impact(encoder.indexed_name()?, &handle, root.as_deref(), limit).await?,
         json,
     )?;
     Ok(())

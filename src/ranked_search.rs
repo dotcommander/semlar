@@ -1,4 +1,7 @@
 //! PostgreSQL ranking behind Semlar's registered Laravel Search engine.
+mod diagnostic;
+mod named_command;
+
 use laravel::db::{AnyQuery, Vector, sqlx::AssertSqlSafe};
 use laravel::search::{Hits, Ranking, Search};
 use laravel::{Result, db};
@@ -19,6 +22,10 @@ pub struct RankExplanation {
     pub relationship_boost: f64,
     pub score: Option<f64>,
     pub rerank_boost: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic_boost: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_promotion: Option<named_command::Promotion>,
     pub rerank_from_rank: Option<usize>,
 }
 
@@ -57,6 +64,24 @@ impl std::fmt::Display for RankExplanation {
                 ", caller/test boost {:.4}",
                 self.relationship_boost
             )?;
+        }
+        if let Some(boost) = self.diagnostic_boost {
+            write!(formatter, ", matching guard and error {boost:.4}")?;
+        }
+        if let Some(promotion) = &self.command_promotion {
+            write!(
+                formatter,
+                ", command {} matched [{}]",
+                promotion.command,
+                promotion.symptoms.join(", ")
+            )?;
+            if let Some(caller) = &promotion.called_from {
+                write!(
+                    formatter,
+                    ", indexed call from {caller} to {}",
+                    promotion.symbol
+                )?;
+            }
         }
         if self.rerank_boost > 0.0 {
             write!(
@@ -480,7 +505,21 @@ async fn hybrid_hits(
     // Source-score a fixed twenty candidates per leg, matching 0.1's top-five
     // window. Longer pages retain the lightweight fused tail without loading or
     // tokenizing its passage bodies. The source-scored prefix stays page-independent.
-    let window = if request.count || offset.saturating_add(limit) > 20 {
+    let source_query = SourceQuery::new(&request.terms);
+    let rerank = CAPTURE.try_with(|state| state.rerank).unwrap_or(false);
+    let eligible_kinds: Option<Vec<String>> =
+        kinds.as_deref().map(serde_json::from_str).transpose()?;
+    let command = if !rerank
+        && eligible_kinds
+            .as_ref()
+            .is_none_or(|kinds| kinds.iter().any(|k| k == "code"))
+    {
+        named_command::Command::parse(&source_query)
+    } else {
+        None
+    };
+    // A named-command comparison needs both leg ranks even on its first page.
+    let window = if command.is_some() || request.count || offset.saturating_add(limit) > 20 {
         1000
     } else {
         20
@@ -521,7 +560,6 @@ async fn hybrid_hits(
         .bind(minimum)
         .select_as()
         .await?;
-    let source_query = SourceQuery::new(&request.terms);
     // Caller/test seeds can be code declarations even when returned evidence is
     // filtered to tests. Only eligible definitions enter the ranked results.
     let explicit_kinds = if matches!(source_query.intent, Intent::Tests | Intent::Callers) {
@@ -530,8 +568,6 @@ async fn hybrid_hits(
         kinds.as_deref()
     };
     let explicit = explicit_definitions(table, &source_query, root, explicit_kinds).await?;
-    let eligible_kinds: Option<Vec<String>> =
-        kinds.as_deref().map(serde_json::from_str).transpose()?;
     let mut candidates: HashMap<i64, HybridPassage> = candidates
         .into_iter()
         .map(|passage| (passage.id, passage))
@@ -618,19 +654,33 @@ async fn hybrid_hits(
         HashMap::new()
     };
     let mut boosts = HashMap::new();
-    if CAPTURE.try_with(|state| state.rerank).unwrap_or(false)
-        && source_query.intent == Intent::General
-    {
-        boosts = rerank_passages(
-            table,
-            &source_query,
-            &mut scored,
-            root,
-            kinds.as_deref(),
-            text_weight,
-            semantic_weight,
-        )
-        .await?;
+    let mut diagnostic_boosts = HashMap::new();
+    let mut command_promotions = HashMap::new();
+    if let Some(command) = command {
+        command_promotions = command
+            .promote(table, &mut scored, text_weight, semantic_weight)
+            .await?;
+    }
+    if rerank && source_query.intent == Intent::General {
+        if diagnostic::is_diagnostic(&source_query) {
+            diagnostic_boosts = diagnostic::rerank(
+                &source_query,
+                &mut scored,
+                (text_weight + semantic_weight) / 2.0,
+            );
+        }
+        if diagnostic_boosts.is_empty() {
+            boosts = rerank_passages(
+                table,
+                &source_query,
+                &mut scored,
+                root,
+                kinds.as_deref(),
+                text_weight,
+                semantic_weight,
+            )
+            .await?;
+        }
     }
     if explaining {
         for (score, passage) in scored.iter().skip(offset as usize).take(limit as usize) {
@@ -649,6 +699,8 @@ async fn hybrid_hits(
                     matched_identifiers,
                     relationship_boost: passage.relation * (text_weight + semantic_weight) / 2.0,
                     score: Some(*score),
+                    command_promotion: command_promotions.remove(&passage.id),
+                    diagnostic_boost: diagnostic_boosts.get(&passage.id).copied(),
                     rerank_boost: boosts.get(&passage.id).copied().unwrap_or(0.0),
                     rerank_from_rank: original_ranks.get(&passage.id).copied(),
                 },
@@ -954,6 +1006,8 @@ pub(crate) async fn ranked_ids(
                         relationship_boost: 0.0,
                         score: None,
                         rerank_boost: 0.0,
+                        diagnostic_boost: None,
+                        command_promotion: None,
                         rerank_from_rank: None,
                     },
                 );
@@ -995,6 +1049,8 @@ mod tests {
             relationship_boost: 0.0,
             score: Some(score),
             rerank_boost: 0.0,
+            diagnostic_boost: None,
+            command_promotion: None,
             rerank_from_rank: None,
         }
     }

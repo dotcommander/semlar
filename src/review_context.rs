@@ -60,6 +60,34 @@ struct File {
     hash: String,
 }
 
+struct FileReview {
+    index: usize,
+    passages: Vec<(Evidence, usize)>,
+    verified: Option<VerifiedText>,
+    outline: Option<evidence::Outline>,
+}
+
+struct VerifiedText {
+    text: String,
+    // Byte offsets of the first line, and of each line after a newline.
+    starts: Vec<usize>,
+}
+
+impl VerifiedText {
+    fn new(text: String) -> Self {
+        let starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        Self { text, starts }
+    }
+
+    fn line(&self, number: usize) -> Option<&str> {
+        let start = *self.starts.get(number.checked_sub(1)?)?;
+        let end = self.starts.get(number).copied().unwrap_or(self.text.len());
+        self.text[start..end].lines().next()
+    }
+}
+
 struct Candidate {
     evidence: Evidence,
     reasons: BTreeSet<String>,
@@ -187,6 +215,7 @@ pub async fn review_context(
     let mut candidates = Vec::<Candidate>::new();
     let mut selected = BTreeMap::<String, usize>::new();
     let mut targets = BTreeSet::<(String, String, String, usize)>::new();
+    let mut current_file: Option<FileReview> = None;
     for (hunk, matching) in hunks.iter().zip(&matches) {
         let reject = |reason: &str| UnmatchedHunk {
             path: hunk.path.clone(),
@@ -225,9 +254,22 @@ pub async fn review_context(
             }));
             continue;
         }
-        let file = &files[found[0]];
-        let passages = file_passages(&mut tx, table, file).await?;
-        if !valid_new_side(file, hunk, &passages) {
+        let index = found[0];
+        let review = match &mut current_file {
+            Some(review) if review.index == index => review,
+            slot => {
+                let file = &files[index];
+                let passages = file_passages(&mut tx, table, file).await?;
+                slot.insert(FileReview {
+                    index,
+                    verified: verified_text(file, &passages),
+                    passages,
+                    outline: None,
+                })
+            }
+        };
+        let passages = &review.passages;
+        if !matches_new_side(review.verified.as_ref(), hunk, passages) {
             unmatched.push(reject("index/diff mismatch: new-side added or context lines do not match verified indexed content; refresh the index for this diff"));
             continue;
         }
@@ -268,8 +310,11 @@ pub async fn review_context(
             ));
         }
         if let Some((first, _)) = passages.first() {
-            let outline = evidence::outline_in(&mut tx, model_name, first).await?;
-            for declaration in outline.declarations {
+            let outline = match &mut review.outline {
+                Some(outline) => outline,
+                slot => slot.insert(evidence::outline_in(&mut tx, model_name, first).await?),
+            };
+            for declaration in &outline.declarations {
                 if !changed_declarations
                     .contains(&(declaration.symbol.clone(), declaration.declaration_line))
                 {
@@ -283,7 +328,7 @@ pub async fn review_context(
                         format!("declaration of changed symbol {}", declaration.symbol),
                     );
                 }
-                for test in declaration.tests {
+                for test in &declaration.tests {
                     if let Some(e) = by_handle(&mut tx, table, &test.handle).await? {
                         add(
                             &mut candidates,
@@ -466,29 +511,62 @@ async fn by_handle(
     }
 }
 
-fn valid_new_side(file: &File, hunk: &Hunk, passages: &[(Evidence, usize)]) -> bool {
+fn reconstructed_file(file: &File, passages: &[(Evidence, usize)]) -> Option<String> {
+    // Extraction keeps source order but may omit whitespace-only spans. Try
+    // only the line breaks implied by the stored line numbers; the whole-file
+    // hash, never the reconstruction heuristic, establishes byte identity.
+    let mut text = String::new();
+    let mut next_line = 1;
+    for (e, _) in passages {
+        if e.start_line < next_line {
+            return None;
+        }
+        for _ in next_line..e.start_line {
+            text.push('\n');
+        }
+        text.push_str(&e.text);
+        next_line = e.start_line + e.text.bytes().filter(|&b| b == b'\n').count();
+    }
+    if blake3::hash(text.as_bytes()).to_hex().as_str() == file.hash {
+        return Some(text);
+    }
+    // AST selections commonly exclude the final newline.
+    text.push('\n');
+    (blake3::hash(text.as_bytes()).to_hex().as_str() == file.hash).then_some(text)
+}
+
+fn verified_text(file: &File, passages: &[(Evidence, usize)]) -> Option<VerifiedText> {
     // Reading is optional: committed passages remain usable if a working file
     // was removed or changed. A matching whole-file hash permits validating lines
     // outside indexed chunks (e.g. blank lines between declarations).
-    let current = fs::read(&file.path)
+    fs::read(&file.path)
         .ok()
         .filter(|bytes| blake3::hash(bytes).to_hex().as_str() == file.hash)
-        .and_then(|bytes| String::from_utf8(bytes).ok());
-    let lines: Option<Vec<_>> = current.as_ref().map(|text| text.lines().collect());
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .or_else(|| reconstructed_file(file, passages))
+        .map(VerifiedText::new)
+}
+
+fn matches_new_side(
+    verified: Option<&VerifiedText>,
+    hunk: &Hunk,
+    passages: &[(Evidence, usize)],
+) -> bool {
     hunk.expected.iter().all(|(line, expected)| {
-        if let Some(lines) = &lines {
-            return *line > 0
-                && lines
-                    .get(line - 1)
-                    .is_some_and(|actual| *actual == expected);
+        if let Some(source) = verified {
+            return source.line(*line) == Some(expected.as_str());
         }
         passages.iter().any(|(e, _)| {
-            // Mid-line chunk splits cannot reliably establish a complete line.
+            // Persisted passages have no byte offsets, and extraction can omit
+            // whitespace-only spans. Even matching line counts cannot prove
+            // that a passage's first/last text is a complete physical line.
+            // Require both boundaries inside the excerpt instead.
             let chunk: Vec<_> = e.text.lines().collect();
             e.start_line > 0
-                && *line >= e.start_line
+                && *line > e.start_line
                 && *line <= e.end_line
                 && chunk.len() == e.end_line - e.start_line + 1
+                && (*line < e.end_line || e.text.ends_with('\n'))
                 && chunk
                     .get(line - e.start_line)
                     .is_some_and(|actual| *actual == expected)
@@ -711,6 +789,156 @@ fn parse(patch: &str) -> Result<Vec<Hunk>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stored_passage(start: usize, end: usize, text: &str) -> (Evidence, usize) {
+        (
+            Evidence {
+                handle: String::new(),
+                root: String::new(),
+                path: String::new(),
+                symbol: String::new(),
+                kind: "code".into(),
+                start_line: start,
+                end_line: end,
+                text: text.into(),
+            },
+            start,
+        )
+    }
+
+    fn valid_new_side(file: &File, hunk: &Hunk, passages: &[(Evidence, usize)]) -> bool {
+        matches_new_side(verified_text(file, passages).as_ref(), hunk, passages)
+    }
+
+    fn single_line_hunk(line: usize, text: &str) -> Hunk {
+        Hunk {
+            path: "worker.rs".into(),
+            deleted: false,
+            start: line,
+            count: 1,
+            expected: vec![(line, text.into())],
+            changed: vec![line],
+        }
+    }
+
+    #[test]
+    fn stale_file_rejects_mid_line_fragments_but_accepts_complete_interior_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.rs");
+        // Omitted trailing spaces prevent whole-file reconstruction, so this
+        // exercises the conservative passage-only fallback.
+        let indexed = "prefix suffix\ncomplete\nlast  \n";
+        let file = File {
+            root: dir.path().to_string_lossy().into_owned(),
+            path: path.to_string_lossy().into_owned(),
+            hash: blake3::hash(indexed.as_bytes()).to_hex().to_string(),
+        };
+        fs::write(&path, "stale working file\n").unwrap();
+        let passages = vec![
+            stored_passage(1, 1, "prefix "),
+            stored_passage(1, 3, "suffix\ncomplete\nlast"),
+        ];
+        for (line, text) in [(1, "prefix "), (1, "suffix"), (3, "last")] {
+            assert!(!valid_new_side(
+                &file,
+                &single_line_hunk(line, text),
+                &passages
+            ));
+        }
+        assert!(valid_new_side(
+            &file,
+            &single_line_hunk(2, "complete"),
+            &passages
+        ));
+        fs::remove_file(&path).unwrap();
+        assert!(valid_new_side(
+            &file,
+            &single_line_hunk(2, "complete"),
+            &passages
+        ));
+    }
+
+    #[test]
+    fn reconstructed_hash_preserves_complete_lines_and_rejects_split_fragments() {
+        let dir = tempfile::tempdir().unwrap();
+        let indexed = "prefix suffix\ncomplete\nlast\n";
+        let file = File {
+            root: dir.path().to_string_lossy().into_owned(),
+            path: dir.path().join("worker.rs").to_string_lossy().into_owned(),
+            hash: blake3::hash(indexed.as_bytes()).to_hex().to_string(),
+        };
+        let passages = vec![
+            stored_passage(1, 1, "prefix "),
+            stored_passage(1, 3, "suffix\ncomplete\nlast"),
+        ];
+        assert_eq!(
+            reconstructed_file(&file, &passages).as_deref(),
+            Some(indexed)
+        );
+        for (line, text) in [(1, "prefix suffix"), (2, "complete"), (3, "last")] {
+            assert!(valid_new_side(
+                &file,
+                &single_line_hunk(line, text),
+                &passages
+            ));
+        }
+        for text in ["prefix ", "suffix"] {
+            assert!(!valid_new_side(
+                &file,
+                &single_line_hunk(1, text),
+                &passages
+            ));
+        }
+        // A skipped blank line can be restored without guessing whitespace.
+        let passages = vec![stored_passage(3, 3, "last")];
+        let blank_file = File {
+            hash: blake3::hash(b"\n\nlast\n").to_hex().to_string(),
+            ..file
+        };
+        assert_eq!(
+            reconstructed_file(&blank_file, &passages).as_deref(),
+            Some("\n\nlast\n")
+        );
+    }
+
+    #[test]
+    fn fallback_accepts_newline_terminated_last_line_but_not_unknown_first_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = File {
+            root: dir.path().to_string_lossy().into_owned(),
+            path: dir.path().join("missing.rs").to_string_lossy().into_owned(),
+            hash: String::new(),
+        };
+        let passages = vec![stored_passage(4, 5, "possibly partial\r\ncomplete\r\n")];
+        assert!(valid_new_side(
+            &file,
+            &single_line_hunk(5, "complete"),
+            &passages
+        ));
+        assert!(!valid_new_side(
+            &file,
+            &single_line_hunk(4, "possibly partial"),
+            &passages
+        ));
+    }
+
+    #[test]
+    fn matching_whole_file_hash_preserves_boundary_line_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.rs");
+        let indexed = "first\nlast";
+        fs::write(&path, indexed).unwrap();
+        let file = File {
+            root: dir.path().to_string_lossy().into_owned(),
+            path: path.to_string_lossy().into_owned(),
+            hash: blake3::hash(indexed.as_bytes()).to_hex().to_string(),
+        };
+        for (line, text) in [(1, "first"), (2, "last")] {
+            assert!(valid_new_side(&file, &single_line_hunk(line, text), &[]));
+        }
+        assert!(!valid_new_side(&file, &single_line_hunk(1, "fir"), &[]));
+    }
+
     #[test]
     fn parses_spaces_quoted_renames_and_zero_counts() {
         let hunks = parse("diff --git a/old name.rs b/new name.rs\n--- a/old name.rs\n+++ b/new name.rs\n@@ -1 +1 @@\n-old\n+new\n--- a/gone.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n").unwrap();

@@ -22,6 +22,7 @@ use std::{
 
 pub const CHUNK_VERSION: &str = "passages-v2";
 pub const HISTORY_LIMIT: usize = 10_000;
+const UNCHANGED_PATH_BATCH: usize = 256;
 
 #[derive(Debug, Default, Serialize)]
 pub struct RefreshStats {
@@ -112,6 +113,14 @@ pub fn identifier_words(text: &str) -> String {
 /// Empty roots refresh every root registered for this model. A model advisory
 /// lock serializes refreshes before reading the committed generation.
 pub async fn refresh(roots: &[PathBuf], model: &SearchModel) -> Result<RefreshStats> {
+    // Laravel Search resolves this singleton when it embeds a sync batch.
+    // Cache keys and generation metadata must describe that same encoder.
+    let encoder = laravel::resolve::<crate::services::Encoder>().await?;
+    let configured = encoder.load_indexed().await?;
+    require!(
+        configured.identity() == model.identity(),
+        "refresh model differs from the configured indexing encoder"
+    );
     let requested = roots
         .iter()
         .map(|root| canonical_root(root))
@@ -246,7 +255,19 @@ async fn refresh_root(
     rebuild: bool,
     stats: &mut RefreshStats,
 ) -> Result<()> {
-    let mut seen = BTreeSet::new();
+    #[derive(laravel::db::FromRow)]
+    struct FileHash {
+        path: String,
+        hash: String,
+    }
+    let mut remaining: BTreeMap<_, _> =
+        db::query!("SELECT path,hash FROM files WHERE model={name} AND root={root}")
+            .select_as::<FileHash>()
+            .await?
+            .into_iter()
+            .map(|file| (file.path, file.hash))
+            .collect();
+    let mut unchanged_paths = Vec::new();
     let mut walker = WalkBuilder::new(root);
     walker
         .follow_links(false)
@@ -282,22 +303,13 @@ async fn refresh_root(
         let text = fs::read_to_string(entry.path())
             .with_context(|| format!("reading indexed source {path}"))?;
         let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-        seen.insert(path.to_owned());
         stats.files += 1;
-        let previous = SourceFile::query()
-            .filter(SourceFile::model.eq(name))
-            .filter(SourceFile::path.eq(path))
-            .value(SourceFile::hash)
-            .await?;
-        if !rebuild && previous.as_deref() == Some(&hash) {
+        if let Some((stored_path, previous_hash)) = remaining.remove_entry(path)
+            && !rebuild
+            && previous_hash == hash
+        {
             stats.unchanged_files += 1;
-            let count = query(format!("SELECT count(*) FROM {table} WHERE path=$1"))?
-                .bind(path)
-                .scalar::<i64>()
-                .await?
-                .unwrap_or(0) as usize;
-            stats.passages += count;
-            stats.reused_embeddings += count;
+            unchanged_paths.push(stored_path);
             continue;
         }
         let extracted = passages::extract(entry.path(), &text, &|text| model.tokens(text))
@@ -425,24 +437,30 @@ async fn refresh_root(
             stats.new_embeddings += batch.len();
         }
     }
-    let old_paths = SourceFile::query()
-        .filter(SourceFile::model.eq(name))
-        .filter(SourceFile::root.eq(root))
-        .pluck(SourceFile::path)
-        .await?;
-    for path in old_paths {
-        if !seen.contains(&path) {
-            let rows = stored_passages(table, &path).await?;
-            for row in rows {
-                retire(name, table, &row).await?;
-            }
-            SourceFile::query()
-                .filter(SourceFile::model.eq(name))
-                .filter(SourceFile::path.eq(path))
-                .delete()
-                .await?;
-            stats.deleted_files += 1;
+    for paths in unchanged_paths.chunks(UNCHANGED_PATH_BATCH) {
+        // Count through the passage path index. A semi-join can scan the full
+        // model table for every batch just after indexing, before ANALYZE.
+        let count = query(format!(
+            "SELECT sum((SELECT count(*) FROM {table} p WHERE p.path=f.path))::bigint
+             FROM jsonb_array_elements_text($1::jsonb) AS f(path)"
+        ))?
+        .bind(serde_json::to_value(paths)?)
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0) as usize;
+        stats.passages += count;
+        stats.reused_embeddings += count;
+    }
+    for path in remaining.into_keys() {
+        for row in stored_passages(table, &path).await? {
+            retire(name, table, &row).await?;
         }
+        SourceFile::query()
+            .filter(SourceFile::model.eq(name))
+            .filter(SourceFile::path.eq(path))
+            .delete()
+            .await?;
+        stats.deleted_files += 1;
     }
     Ok(())
 }

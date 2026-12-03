@@ -15,6 +15,12 @@ Hybrid search is the default. Use `--mode lexical` for terms in the source or `-
 | See why a passage ranked highly | `semlar search 'index refresh' --explain` |
 | Compare neighboring passages in the top-ranked file | `semlar search 'index refresh' --rerank` |
 
+For a report such as “config validation rejected request_timeout,” try
+`semlar search 'config validation rejected request_timeout' --rerank --explain`.
+When a queried identifier appears in a condition followed by an error, hybrid
+search can promote the matching code across up to three files. The explanation
+shows the guard's contribution. Explicit requests for tests keep test-intent ranking.
+
 ## Follow a citation
 
 Replace `HANDLE` with a citation from your search results.
@@ -61,6 +67,8 @@ In search JSON, `score` is the reciprocal of the result's position. Add `--expla
 
 <details>
 <summary>Run the PostgreSQL integration checks</summary>
+
+Run `scripts/dogfood` from this checkout to exercise the CLI on Semlar's own source. It starts with exact lookup and works up to a multi-file patch review. Each stage creates a disposable PostgreSQL database and uses the pinned base model. The local PostgreSQL role needs permission to create databases.
 
 Prepare both pinned models and a local PostgreSQL role that can create test databases. Set `SEMLAR_TEST_ADMIN_URL` to use a different administrative connection.
 

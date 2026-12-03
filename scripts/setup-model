@@ -10,6 +10,7 @@ from pathlib import Path
 
 MODEL = "potion-base-32M"
 MODELS = {
+    "potion-retrieval-32M": "6fc8051fab2a1e0ee76689cf08c853792ac285e7",
     "potion-base-32M": "1e5a03f8eeb2c98b928fbbd846f22f816360919f",
     "potion-code-16M-v2": "e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
 }

@@ -1,0 +1,21 @@
+diff --git a/src/search_model.rs b/src/search_model.rs
+index c2843f1..5d4a11b 100644
+--- a/src/search_model.rs
++++ b/src/search_model.rs
+@@ -107,0 +107,16 @@ impl SearchModel {
++
++/// Indexed parallel iteration keeps the input order. Short requests avoid
++/// scheduling overhead, and concurrent batches share Rayon's process-wide pool.
++pub(crate) fn ordered_batch(
++    texts: &[String],
++    encode: impl Fn(&str) -> Result<Vec<f32>> + Sync,
++) -> Result<Vec<Vec<f32>>> {
++    if texts.len() < 8 {
++        return texts.iter().map(|text| encode(text)).collect();
++    }
++    texts
++        .par_iter()
++        .with_min_len(4)
++        .map(|text| encode(text))
++        .collect()
++}

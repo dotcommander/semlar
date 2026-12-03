@@ -209,13 +209,17 @@ pub fn assert_citation(fixture: &Fixture, model: &str, cited: &Value) -> Result<
     let source = fs::read_to_string(got["path"].as_str().unwrap())?;
     let start = got["start_line"].as_u64().unwrap() as usize;
     let end = got["end_line"].as_u64().unwrap() as usize;
-    let excerpt = source
-        .lines()
-        .skip(start - 1)
-        .take(end - start + 1)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(text(&got).trim_end(), excerpt.trim_end());
+    // Syntax nodes and bounded chunks can start or end mid-line. Match the
+    // exact bytes and require the excerpt to span the full cited line range.
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let cited_lines = &lines[start - 1..end];
+    let excerpt = text(&got);
+    assert_eq!(excerpt.split_inclusive('\n').count(), cited_lines.len());
+    assert!(
+        cited_lines.concat().contains(excerpt),
+        "citation differs from {}:{start}-{end}",
+        got["path"]
+    );
     Ok(())
 }
 

@@ -1,5 +1,12 @@
 # Release notes
 
+## 0.3.0
+
+- Split documents with `POST /api/chunk`. Each chunk includes its token count, exact UTF-8 byte offsets, and source line range. No database is required.
+- Select `potion-retrieval-32M` for local embeddings and chunking. Code indexing and search still use the base or code model. If you switch embedding models, regenerate stored vectors even when the dimensions match.
+- Use `--rerank --explain` to surface matching error guards for diagnostic queries. Hybrid search can also find command implementations and their direct supporting calls for questions that name a command.
+- Refresh unchanged files with fewer database queries. Exact references and citation relocation read candidate rows in batches, and patch review verifies new-side lines against indexed source.
+
 ## 0.2.0
 
 Semlar now runs on Laravel for Rust with PostgreSQL and pgvector. The CLI and HTTP server share a local encoder and a transactional search index.

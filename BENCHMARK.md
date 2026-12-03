@@ -135,3 +135,40 @@ The control is the serial 0.2 release immediately before the batch change. The u
 A single local HTTP client posted deterministic source excerpts from the frozen corpus over a persistent loopback connection. The 256-text request contained 223,626 bytes of source text, with a median of 855 bytes per excerpt. Each measurement includes request transfer, encoding, response serialization and reading the full body. It excludes cold model loading, client-side float decoding and database writes. Each model ran in serial, parallel, parallel, serial order, with two warmup requests per size and format in each process and 20 measured requests per table cell across both processes.
 
 At 256 texts, the packed responses were 524,288 bytes for base and 262,144 bytes for code, down from 1,627,120 and 796,683 bytes of JSON. For both models at all three sizes, decoding the serial and parallel JSON to float32 produced byte-identical matrices to the packed responses. Raw samples, executable hashes and vector digests are in `.work/benchmark/embed-throughput.json`.
+
+## Fast embeddings for local apps
+
+We tested a documentation assistant with 24 questions and 24 passages from Semlar’s own guides. Each question had one expected passage. We froze the questions, passages and labels before encoding, then ranked passages by cosine similarity alone.
+
+| Model | Expected passage first | In the top five | One text, median | 256 texts, median |
+|---|---:|---:|---:|---:|
+| Potion Base 32M | 21/24 | 24/24 | 0.180 ms | 1.741 ms |
+| Potion Retrieval 32M | 20/24 | 24/24 | 0.168 ms | 1.543 ms |
+| BGE Small EN v1.5 | 23/24 | 24/24 | 27.30 ms | 9,371 ms |
+
+On an Apple M2 Max, the two Potion models ran through Semlar’s packed HTTP endpoint over a persistent loopback connection. BGE ran in a separate Python experiment with ONNX Runtime 1.23.2 on CPU, using the model’s retrieval prefix for queries and normalized CLS vectors. Its timing excludes HTTP. Each runtime used four compute threads. Timings cover document encoding after three warmups, with 15 measured requests per batch size. The batch of 256 cycles through the same 24 passages. BGE pads each batch to its longest input.
+
+Base remains the default. Potion Retrieval had comparable latency and one fewer first-place answer on this small, hand-labeled task. BGE gained two first-place answers over base at substantially higher CPU latency. These measurements cover short English documentation passages. The frozen corpus and per-query rankings are in `.work/benchmark/fast-embedding-trial/`. [BGE model and pooling instructions](https://huggingface.co/BAAI/bge-small-en-v1.5/tree/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a)
+
+## Finding the line that caused a bug
+
+We searched committed Go sources from three pre-fix jskill revisions. Each comparison used the same index, base embedding model, query, and ten-result limit across all three modes. The benchmark checks the file, line range, and source text at the known cause. For the lock-wait case it scores the supporting test separately.
+
+| Query target | Hybrid | Previous reranker | Diagnostic reranker |
+|---|---:|---:|---:|
+| Validator rejecting an omitted lock wait | 10th | 10th | 3rd |
+| Supporting test when requested explicitly | 1st | 1st | 1st |
+| Parser rejecting a missing selection-config path | Outside top 10 | Outside top 10 | Outside top 10 |
+| Hidden Markdown file admitted to knowledge search | Outside top 10 | Outside top 10 | Outside top 10 |
+
+Following the diagnostic results in order reached the lock-wait guard after three distinct files, compared with five for both earlier modes. The two held-out bugs concern a parser field annotation and a missing exclusion. Neither produced a top-ten causal hit. This limits the case for enabling diagnostic reranking by default.
+
+Across the existing 33 held-out questions, code-model passage hits in the top five rose from 25 to 26 against the previous reranker. Base-model hits stayed at 23. Both models retained their previous reranked hit counts on the original 30 questions and six additional questions. On the existing 210-query debug code-model timing check, warm p95 was 28.21 ms against the 34.936 ms ceiling. That timing uses the frozen three-repository corpus. The separate jskill lock-wait query on the base model measured 57.83 ms p95 over seven warm runs.
+
+To reproduce the diagnostic cases, supply an unchanged 0.2 release binary, the candidate binary, a jskill clone containing the pinned revisions, and a fresh disposable PostgreSQL database. The runner migrates that database and indexes temporary source snapshots. It prints line ranks, distinct file counts, and warm latency per query. [Case definitions](fixtures/diagnostic-ranking.json)
+
+```sh
+python3 scripts/diagnostic_bench.py --jskill /path/to/jskill \
+  --baseline /path/to/previous/semlar --candidate target/release/semlar \
+  --database-url postgresql://localhost/semlar_diagnostic_bench
+```

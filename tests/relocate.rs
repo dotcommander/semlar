@@ -79,3 +79,41 @@ fn duplicate_relocation_candidates_preserve_ambiguity_and_root_boundaries() -> R
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires PostgreSQL"]
+fn relocation_batches_keep_exact_totals_late_ties_and_top_k_for_both_models() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let retired = format!("sem1-999999-{}", "0".repeat(64));
+    let content_hash = blake3::hash(b"same").to_hex().to_string();
+    for (model, table) in [(BASE, "base_passages"), (CODE, "code_passages")] {
+        fixture.sql(&format!(
+            "INSERT INTO passage_history (model,handle,root,path,symbol,kind,signature_hash,start_line,end_line,declaration_line,content_hash,normalized_hash)
+             VALUES ('{model}','{retired}','/project','/project/old.rs','work','code','',1,1,1,'{content_hash}','');
+             INSERT INTO {table} (path,root,symbol,kind,start_line,end_line,text,content_hash,signature,identifiers,declaration_line)
+             SELECT CASE WHEN n>=299 THEN '/project/z.rs' ELSE '/project/' || lpad(n::text,4,'0') || '.rs' END,
+                    '/project',CASE WHEN n<=300 THEN 'work' ELSE 'unrelated' END,'code',1,1,
+                    CASE WHEN n IN (299,300) THEN 'same' ELSE 'different' END,'','','',1
+             FROM generate_series(1,317) n;
+             INSERT INTO {table} (path,root,symbol,kind,start_line,end_line,text,content_hash,signature,identifiers,declaration_line)
+             VALUES ('/foreign/work.rs','/foreign','work','code',1,1,'same','','','',1)"
+        ))?;
+        let result = fixture.json(model, &["relocate", &retired, "--limit", "4", "--json"])?;
+        assert_eq!(result["total_candidates"], 300);
+        assert_eq!(result["ambiguous"], true);
+        assert_eq!(result["status"], "suggestions");
+        let candidates = array(&result, "candidates");
+        assert_eq!(candidates.len(), 4);
+        assert_eq!(candidates[0]["score"], 100);
+        assert_eq!(candidates[1]["score"], 100);
+        assert!(handle(&candidates[0]) < handle(&candidates[1]));
+        assert_eq!(candidates[2]["path"], "/project/0001.rs");
+        assert_eq!(candidates[3]["path"], "/project/0002.rs");
+        assert!(candidates.iter().all(|c| c["root"] == "/project"));
+        let limited = fixture.json(model, &["relocate", &retired, "--limit", "1", "--json"])?;
+        assert_eq!(limited["total_candidates"], 300);
+        assert_eq!(limited["ambiguous"], true);
+        assert_eq!(array(&limited, "candidates"), &candidates[..1]);
+    }
+    Ok(())
+}

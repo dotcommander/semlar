@@ -1,9 +1,9 @@
 [package]
 name = "semlar"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Search local code and notes, trace diagnostics, and build cited review context"
+description = "Serve fast local text embeddings, search code and notes, trace diagnostics, and build cited review context"
 license = "MIT"
 repository = "https://github.com/dotcommander/semlar"
 readme = "README.md"

@@ -22,6 +22,7 @@ pub fn configure() -> ApplicationBuilder {
                 });
             app.search().embed_with(|texts| async move {
                 let encoder = laravel::resolve::<Encoder>().await?;
+                encoder.indexed_name()?;
                 let vectors = encoder.embed(texts).await?;
                 Ok(vectors.into_iter().map(Into::into).collect())
             });
