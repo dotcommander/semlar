@@ -76,6 +76,7 @@ pub struct SourceFile {
     pub path: String,
     pub root: String,
     pub hash: String,
+    pub source_sha256: String,
 }
 
 #[model(table = "meta")]

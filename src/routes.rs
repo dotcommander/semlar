@@ -8,8 +8,11 @@ use crate::{
     services::Encoder,
 };
 
-pub fn health_route(route: &mut Router) {
+mod openai;
+
+pub fn root(route: &mut Router) {
     route.get("/health", health);
+    route.post("/v1/embeddings", openai::embeddings);
 }
 
 pub fn api(route: &mut Router) {
@@ -17,6 +20,26 @@ pub fn api(route: &mut Router) {
     route.post("/chunk", chunk);
     route.post("/search", search);
     route.post("/context", context);
+    route.post("/status", status);
+}
+
+#[derive(Deserialize, laravel::validation::Validate)]
+struct StatusRequest {
+    root: String,
+}
+
+async fn status(
+    encoder: Inject<Encoder>,
+    request: Request,
+) -> laravel::Result<Json<crate::registered_root::Snapshot>> {
+    let request: StatusRequest = request.json()?;
+    Ok(Json(
+        crate::registered_root::status(
+            encoder.indexed_name()?,
+            std::path::Path::new(&request.root),
+        )
+        .await?,
+    ))
 }
 
 async fn health(encoder: Inject<Encoder>) -> Json<Value> {
@@ -25,6 +48,7 @@ async fn health(encoder: Inject<Encoder>) -> Json<Value> {
 
 #[derive(Deserialize, laravel::validation::Validate)]
 struct EmbedRequest {
+    model: Option<String>,
     texts: Vec<String>,
     kind: Option<String>,
     format: Option<String>,
@@ -39,6 +63,19 @@ struct Embeddings {
     embeddings: Vec<Vec<f32>>,
 }
 
+fn validate_texts(texts: &[String]) -> std::result::Result<(), &'static str> {
+    if texts.is_empty() || texts.len() > MAX_BATCH {
+        return Err("texts must contain 1 to 256 strings");
+    }
+    if texts
+        .iter()
+        .any(|s| s.trim().is_empty() || crate::binary_text(s))
+    {
+        return Err("texts must contain nonempty, printable text");
+    }
+    Ok(())
+}
+
 async fn embed(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Response> {
     let request: EmbedRequest = request.json()?;
     let kind = request.kind.unwrap_or_else(|| "document".into());
@@ -49,17 +86,23 @@ async fn embed(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Re
     if !matches!(format, "json" | "f32le") {
         laravel::abort!(422, "format must be json or f32le");
     }
-    if request.texts.is_empty() || request.texts.len() > MAX_BATCH {
-        laravel::abort!(422, "texts must contain 1 to 256 strings");
+    if let Err(message) = validate_texts(&request.texts) {
+        laravel::abort!(422, message);
     }
-    if request
-        .texts
-        .iter()
-        .any(|s| s.trim().is_empty() || crate::binary_text(s))
-    {
-        laravel::abort!(422, "texts must contain nonempty, printable text");
-    }
-    let embeddings = encoder.embed(request.texts).await?;
+    let selected = match encoder.embedding_kind(request.model.as_deref()) {
+        Ok(kind) => kind,
+        Err(err) => laravel::abort!(422, err.to_string()),
+    };
+    let model = match encoder.load_kind(selected).await {
+        Ok(model) => model,
+        Err(err) => {
+            laravel::report(err);
+            return Ok(Json(json!({"message": unavailable_model(selected)})).with_status(503));
+        }
+    };
+    let identity = model.identity().to_owned();
+    let texts = request.texts;
+    let embeddings = tokio::task::spawn_blocking(move || model.embed_batch(&texts)).await??;
     if format == "f32le" {
         let dim = embeddings[0].len();
         let count = embeddings.len();
@@ -69,19 +112,29 @@ async fn embed(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Re
         }
         return Ok(body
             .with_header("content-type", "application/octet-stream")
-            .with_header("x-semlar-model", encoder.name())
+            .with_header("x-semlar-model", selected.name())
+            .with_header("x-semlar-model-identity", identity)
             .with_header("x-semlar-kind", kind)
             .with_header("x-semlar-dim", dim.to_string())
             .with_header("x-semlar-count", count.to_string()));
     }
     Ok(Json(Embeddings {
-        model: encoder.name().to_owned(),
+        model: selected.name().to_owned(),
         dim: embeddings[0].len(),
         count: embeddings.len(),
         kind,
         embeddings,
     })
-    .into_response())
+    .into_response()
+    .with_header("x-semlar-model-identity", identity))
+}
+
+fn unavailable_model(kind: crate::search_model::ModelKind) -> String {
+    format!(
+        "Cannot load {}. Verify its assets with scripts/setup-model --model {} and retry.",
+        kind.name(),
+        kind.name()
+    )
 }
 
 #[derive(Deserialize)]

@@ -6,9 +6,19 @@
 SERVER_HOST=127.0.0.1 SERVER_PORT=8787 semlar
 ```
 
-In a second terminal, run `curl -sS http://127.0.0.1:8787/health` to see the selected model and its dimensions. If you bind to a non-loopback hostname, configure the public origin with `APP_URL`.
+In a second terminal, run `curl -sS http://127.0.0.1:8787/health` to see the selected model and its dimensions. If you bind to a non-loopback hostname, configure the public origin with `APP_URL`. Browser reads are same-origin by default.
 
-## Search indexed code
+## Read the committed index
+
+`POST /api/status` accepts `{"root":"/absolute/collection/path"}` and returns `root`, `registered`, `generation`, `model`, `model_identity`, `dimensions`, `chunker_version`, `notes_only`, `include_ignored`, `files`, and `passages`. It reads PostgreSQL without loading model assets or refreshing source files. `generation` is an opaque string, published in the same transaction as the root's indexed rows. An unknown root reports `registered=false` with an empty generation. A committed empty root reports `registered=true` with zero counts.
+
+Search requests with an explicit registered root return this metadata under `snapshot`, read from the same repeatable-read transaction as the hits. Hits include `source_sha256`, the full indexed source's SHA-256, and nullable `start_byte` and `end_byte` for its half-open UTF-8 excerpt. Refresh an older installation to populate these fields. The text retains the indexed document's exact bytes. Reopen the source and compare its digest and excerpt before presenting it as a current citation.
+
+On upgrade, admission flags describe the policy for the next refresh. Existing passages stay readable until that refresh commits. A registered root upgraded from an older index can have an empty generation until its first refresh. Run `semlar index /absolute/collection/path` and retry. Search and context return HTTP 422 when the requested root is missing or unregistered for the selected model. Send the same absolute root in status and search requests.
+
+<a id="search-indexed-code"></a>
+
+## Search indexed code or notes
 
 [Create the PostgreSQL database](setup.md#create-the-database) and index your repo with `semlar index "$PWD"` before using the search or context endpoints.
 
@@ -32,6 +42,20 @@ curl -sS http://127.0.0.1:8787/api/embed \
 
 Send 1–256 nonempty strings per request. The JSON response contains one vector per input, in the same order. The default `kind` is `document`. Use `"kind":"query"` for search queries.
 
+### Select the model per request
+
+One server can embed documents with `potion-base-32M`, `potion-retrieval-32M`, or `potion-code-16M-v2`. Pass `model` to either embedding endpoint. For example, to embed a rewritten passage with the retrieval model:
+
+```sh
+curl --fail-with-body -sS http://127.0.0.1:8787/api/embed \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"potion-retrieval-32M","texts":["how to resume an interrupted job"]}'
+```
+
+The server loads each model on first use. `SEMLAR_MODEL_DIR` overrides the directory for the configured default. Additional models use their standard installation directories. If a model cannot load, the request returns HTTP 503. Install or repair its assets with `scripts/setup-model --model NAME` and retry the same request.
+
+Omitting `model` selects the server default. Search and indexing also use that default. Successful embedding responses include `X-Semlar-Model-Identity`, which identifies the model, encoding version, and asset digest. Store it alongside reusable vectors and compare identities before combining vectors. Base and retrieval both produce 512 coordinates in different vector spaces.
+
 ### Read packed float32 vectors
 
 For a numerical client, request `f32le` to receive consecutive rows of little-endian float32 values.
@@ -44,6 +68,23 @@ curl --fail-with-body -sS http://127.0.0.1:8787/api/embed \
 ```
 
 Read the row count and dimensions from `X-Semlar-Count` and `X-Semlar-Dim`. With NumPy, use `numpy.fromfile("embeddings.f32", dtype="<f4").reshape(count, dim)`. The response also identifies the model and input kind in `X-Semlar-Model` and `X-Semlar-Kind`.
+
+## Use the OpenAI Python SDK
+
+Point the client at Semlar and pass a placeholder API key for the SDK. Use an exact Semlar model name to select its vector space. The compatibility alias `text-embedding-3-small` selects the server default, as does omitting `model` in a direct HTTP request. Any other unknown name returns HTTP 400 with `error.param` set to `model`. Read `result.model` to identify the local encoder used.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="local")
+result = client.embeddings.create(
+    model="text-embedding-3-small",
+    input=["retry a failed job", "resume a queued task"],
+)
+print(result.model, result.usage.prompt_tokens, len(result.data[0].embedding))
+```
+
+`POST /v1/embeddings` accepts a single string or a batch of 1–256 strings. Each entry’s index matches its input position. With the SDK’s default encoding, Semlar sends padded Base64 and the SDK decodes each vector to floats. Direct HTTP requests default to float arrays. If you supply `dimensions`, use the requested model’s width (512 for base or retrieval, 256 for code).
 
 ## Chunk a document
 

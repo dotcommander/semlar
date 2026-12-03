@@ -21,6 +21,18 @@ When a queried identifier appears in a condition followed by an error, hybrid
 search can promote the matching code across up to three files. The explanation
 shows the guard's contribution. Explicit requests for tests keep test-intent ranking.
 
+## Group similar passages
+
+```sh
+semlar cluster --root ./notes --kind note --json
+```
+
+The command reads the selected model’s stored vectors. It visits passages in path and line order. Each passage joins the group with the closest representative when its cosine similarity meets `--threshold` (default `0.75`). Otherwise it starts a candidate group. The first passage stays the representative, so every member meets the threshold against the passage shown. The result depends on passage order. Independent sources can land in the same group through shared vocabulary or boilerplate. Each member keeps its own citation. The caller decides whether the sources share an origin.
+
+The command copies the selected rows, spilling to a temporary file above 4 MiB, and releases its database transaction before comparing vectors. At threshold 1 it uses an exact direction lookup, including positively scaled vectors. Lower thresholds compare representatives with conservative distance bounds. Their worst-case comparison count remains quadratic in the number of passages.
+
+Groups contain at least two passages. Singletons and passages with missing or zero vectors appear under `unassigned`. Each member has a citation accepted by `semlar get`. Omit `--kind` to include all kinds, or repeat it to combine kinds. Lower the threshold for broader groups or raise it for tighter matches.
+
 ## Follow a citation
 
 Replace `HANDLE` with a citation from your search results.
@@ -29,20 +41,40 @@ Replace `HANDLE` with a citation from your search results.
 |---|---|
 | Read the excerpt and three surrounding lines | `semlar get HANDLE --context-lines 3` |
 | See declarations and directly calling tests in its file | `semlar outline HANDLE` |
-| Find its direct callers and tests across the indexed root | `semlar impact HANDLE` |
-| Look for a counterpart in another indexed project | `semlar analog HANDLE --root /path/to/other-project` |
+| Find code and tests that call the same name in the indexed root | `semlar impact HANDLE` |
+| Rank passages in another indexed project by vector similarity | `semlar analog HANDLE --root /path/to/other-project` |
 | Find possible replacements for an old citation | `semlar relocate HANDLE` |
 
 Call relationships come from syntax. If multiple declarations share a name, inspect the cited candidates. Relocation searches the selected model's last 10,000 retired citations.
+
+## Review a patch
+
+`semlar-review` reads a unified diff from stdin. Index the working tree to retrieve enclosing declarations for matching changes. Save the exact diff when you need to reopen a patch citation later.
+
+```sh
+git diff --cached > staged.patch
+semlar-review context --root "$PWD" --budget 1500 --json < staged.patch
+semlar-review get PATCH_HANDLE --patch staged.patch
+```
+
+Each hunk reports coverage. `complete` means the index verifies the new-side lines and the output includes an enclosing declaration for every added line. When the diff differs from the index, a `patch1-` citation identifies the supplied patch bytes. `partial` means some evidence was returned. `unmatched` means none fit or could be verified. Incomplete coverage gives a nonzero exit status, including with `--json`. Existing scripts can still use `semlar review-context` and `semlar get HANDLE --patch FILE`.
 
 ## Work with more than one project
 
 ```sh
 semlar index /path/to/app /path/to/library
 semlar search 'retry policy' --root /path/to/library
+semlar trace 'src/main.rs:42' --root /path/to/app
+semlar refs retry_policy --root /path/to/library
 ```
 
-Use separate, non-overlapping roots. Run `semlar index` with no paths to refresh every registered root for the selected model. An unchanged refresh computes zero new embeddings.
+Use separate, non-overlapping roots. Run `semlar index` with no paths to refresh every registered root for the selected model. An unchanged refresh computes zero new embeddings. After moving or deleting a checkout, run `semlar forget /old/absolute/path` for the selected model. This retires its indexed passages and removes the registration in one transaction. A repeated removal reports zero removed roots. Index the new path if the checkout moved.
+
+For an admitted document collection, use `semlar index --notes-only /path/to/records --json`. This registration admits visible, regular UTF-8 `.md` and `.txt` files, including uppercase extensions, and retains that filter on later refreshes. It skips binary files, hidden entries and symlinks. Ignore rules apply by default. To include otherwise eligible files in ignored paths and normally skipped directories such as `build` and `vendor`, run `semlar index --include-ignored /path/to/records`. Restore the default with `semlar index --respect-ignores /path/to/records`. Both choices persist on the named registration. `semlar status --root /path/to/records --json` reads its committed generation, admission settings, indexed model identity, dimensions, chunker version, and file and passage counts without loading model assets. Unknown roots return `registered=false`. A committed empty root returns `registered=true` and zero counts. Refresh publishes its generation and source rows in one transaction.
+
+Root-scoped search and clustering return a `snapshot` with the same metadata from the transaction that read their rows. Search hits and cluster members include the full source's `source_sha256` and half-open UTF-8 `start_byte` and `end_byte`. Existing installations populate digest and offset fields on their next refresh. The excerpt retains the indexed source bytes, including CRLF. Clients can reopen a source and verify its digest and byte slice before exposing the citation.
+
+`trace` accepts file-and-line locations for every indexed extension. Python and Swift have searchable, citable text excerpts. Markdown also has indexed headings. Declaration and call queries use the Rust, Go, TypeScript/TSX, JavaScript/JSX and PHP grammars. Outline JSON reports the file's `capability` and any `limitation`.
 
 ## Use results in a script
 

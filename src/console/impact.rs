@@ -2,7 +2,7 @@ use crate::services::Encoder;
 use laravel::{console::command, container::Inject};
 use std::path::PathBuf;
 
-/// Show cited direct callers and tests grouped by file.
+/// Show indexed calls and tests that match a declaration's name.
 #[command("impact")]
 async fn impact(
     handle: String,

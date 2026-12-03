@@ -35,6 +35,6 @@ pub fn configure() -> ApplicationBuilder {
             }
         })
         .with_routing(|routing, _| {
-            routing.routes(routes::health_route).api(routes::api);
+            routing.routes(routes::root).api(routes::api);
         })
 }

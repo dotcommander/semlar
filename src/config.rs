@@ -19,3 +19,12 @@ fn search(_env: &Env) -> Search {
         ..Search::default()
     }
 }
+
+// Indexed endpoints return local source text. Browser access is same-origin by default.
+#[config::section]
+fn cors(_env: &Env) -> config::cors::Cors {
+    config::cors::Cors {
+        paths: Vec::new(),
+        ..Default::default()
+    }
+}

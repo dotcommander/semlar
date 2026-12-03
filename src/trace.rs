@@ -3,7 +3,7 @@ use crate::{evidence, store};
 use laravel::Result;
 use laravel::db::{AnyRow, AnyTransaction, sqlx::AssertSqlSafe};
 use serde::Serialize;
-use std::{collections::HashSet, fmt};
+use std::{collections::HashSet, fmt, path::Path};
 
 const MAX_INPUT: usize = 64 * 1024;
 const MAX_LOCATIONS: usize = 32;
@@ -53,12 +53,26 @@ impl fmt::Display for TraceResult {
 /// 8 KiB of message text, 16 FTS terms, 256 message candidates, 128 literals
 /// per candidate and 20 excerpts (each at most 64 KiB) are considered.
 pub async fn trace(model: &str, diagnostic: &str, limit: usize) -> Result<TraceResult> {
+    trace_in_root(model, diagnostic, limit, None).await
+}
+
+/// Restrict every location and message candidate to one registered root.
+pub async fn trace_in_root(
+    model: &str,
+    diagnostic: &str,
+    limit: usize,
+    root: Option<&Path>,
+) -> Result<TraceResult> {
     crate::require!(
         diagnostic.len() <= MAX_INPUT,
         "diagnostic exceeds 64 KiB limit"
     );
     let table = store::passage_table(model)?;
     let mut tx = evidence::snapshot().await?;
+    let root = match root {
+        Some(root) => Some(crate::registered_root::resolve(&mut tx, model, root).await?),
+        None => None,
+    };
     let cap = limit.min(MAX_HITS);
     let mut result = TraceResult {
         hits: Vec::new(),
@@ -72,7 +86,7 @@ pub async fn trace(model: &str, diagnostic: &str, limit: usize) -> Result<TraceR
     result.truncated = locations.len() > MAX_LOCATIONS || diagnostic.matches(':').count() > 1024;
     let mut seen = HashSet::new();
     for location in locations.iter().take(MAX_LOCATIONS) {
-        let paths = matching_paths(&mut tx, model, &location.path).await?;
+        let paths = matching_paths(&mut tx, model, &location.path, root.as_deref()).await?;
         // A basename or relative suffix shared by roots is not resolved by row order.
         if paths.len() != 1 {
             continue;
@@ -81,11 +95,13 @@ pub async fn trace(model: &str, diagnostic: &str, limit: usize) -> Result<TraceR
             .query(AssertSqlSafe(format!(
                 "SELECT id,path,start_line,end_line,text FROM {table}
                  WHERE path=$1 AND $2 BETWEEN start_line AND end_line AND octet_length(text)<=$3
+                 AND ($4::text IS NULL OR root=$4)
                  ORDER BY end_line-start_line,start_line,id LIMIT 1"
             )))
             .bind(&paths[0])
             .bind(location.line as i64)
             .bind(MAX_TEXT as i64)
+            .bind(root.as_deref())
             .select_one()
             .await?
             .map(|row| passage(&row, location.line, "observed location", &location.fragment))
@@ -97,7 +113,7 @@ pub async fn trace(model: &str, diagnostic: &str, limit: usize) -> Result<TraceR
         }
     }
     if result.hits.is_empty() {
-        message_hits(&mut tx, table, diagnostic, &mut result).await?;
+        message_hits(&mut tx, table, diagnostic, root.as_deref(), &mut result).await?;
     }
     if result.hits.len() > cap {
         result.truncated = true;
@@ -152,12 +168,7 @@ fn locations(input: &str) -> Vec<Location> {
             .find(|(_, c)| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '`' | '='))
             .map_or(0, |(i, c)| i + c.len_utf8());
         let path = &before[start..];
-        if ![
-            ".rs", ".go", ".php", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
-        ]
-        .iter()
-        .any(|ext| path.ends_with(ext))
-        {
+        if !crate::passages::supported(Path::new(path)) {
             continue;
         }
         if path.contains(':') || path.split('/').any(|part| part == "..") {
@@ -189,12 +200,14 @@ async fn matching_paths(
     tx: &mut AnyTransaction<'_>,
     model: &str,
     path: &str,
+    root: Option<&str>,
 ) -> Result<Vec<String>> {
-    let rows = tx.query("SELECT path FROM files WHERE model=$1 AND (path=$2 OR ($3 AND right(path,length($4))=$4)) ORDER BY path LIMIT 2")
+    let rows = tx.query("SELECT path FROM files WHERE model=$1 AND (path=$2 OR ($3 AND right(path,length($4))=$4)) AND ($5::text IS NULL OR root=$5) ORDER BY path LIMIT 2")
         .bind(model)
         .bind(path)
         .bind(!path.starts_with('/'))
         .bind(format!("/{path}"))
+        .bind(root)
         .select().await?;
     rows.into_iter()
         .map(|row| Ok(row.try_get("path")?))
@@ -246,6 +259,7 @@ async fn message_hits(
     tx: &mut AnyTransaction<'_>,
     table: &str,
     input: &str,
+    root: Option<&str>,
     result: &mut TraceResult,
 ) -> Result<()> {
     // Frame metadata is useful for locations, never for message retrieval.
@@ -294,11 +308,12 @@ async fn message_hits(
         .query(AssertSqlSafe(format!(
             "SELECT id,path,start_line,end_line,text FROM {table}
          WHERE to_tsvector('simple',text) @@ to_tsquery('simple',$1)
-         AND octet_length(text)<=$2 ORDER BY id LIMIT $3"
+         AND octet_length(text)<=$2 AND ($4::text IS NULL OR root=$4) ORDER BY id LIMIT $3"
         )))
         .bind(&query)
         .bind(MAX_TEXT as i64)
         .bind((MAX_CANDIDATES + 1) as i64)
+        .bind(root)
         .select()
         .await?;
     let candidates = rows

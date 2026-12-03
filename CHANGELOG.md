@@ -1,5 +1,16 @@
 # Release notes
 
+## 0.4.0
+
+- Search a registered root against a committed index generation. Scoped search and clustering return that generation, source SHA-256 digests, and byte and line ranges. Inspect the index with `semlar status --root ROOT` or `POST /api/status`.
+- Index Markdown and plain text with `index --notes-only ROOT`. Ignore rules apply by default. `--include-ignored` and `--respect-ignores` change the policy on an explicitly named root.
+- Group passages by cosine similarity with `semlar cluster`. Each passage keeps its own citation. Scope `refs` and `trace` to a registered root with `--root`. Use `semlar forget ROOT` to retire a registration after moving or deleting its source directory.
+- Use the companion `semlar-review` CLI to retrieve context for a diff or verify a patch citation. Existing `semlar review-context` and `semlar get HANDLE --patch FILE` commands remain available.
+- Select the local encoder per embedding request and read its identity from `X-Semlar-Model-Identity`. On `/v1/embeddings`, `text-embedding-3-small` selects the server default. Unknown names return HTTP 400.
+- Browser clients now need a same-origin path to the indexed HTTP endpoints. Local CLI and direct HTTP requests continue to work.
+
+**Upgrade from 0.3.0.** Apply the database migrations before starting the new service. Refresh existing roots to populate generations and citation offsets. [Upgrade instructions](docs/setup.md#upgrade-a-running-search-service)
+
 ## 0.3.0
 
 - Split documents with `POST /api/chunk`. Each chunk includes its token count, exact UTF-8 byte offsets, and source line range. No database is required.

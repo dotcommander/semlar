@@ -53,6 +53,11 @@ fn isolated(c: char) -> bool {
         0x2b820..=0x2ceaf | 0x2f800..=0x2fa1f)))
 }
 
+// The compatibility tokenizer orders literal hits across the complete input.
+pub(crate) fn contains_literal(text: &str) -> bool {
+    text.match_indices('[').any(|(at, _)| starts_literal(&text[at..]))
+}
+
 impl FastWordPiece {
     pub(crate) fn sem_ids(&self, text: &str, start: u32, end: u32, limit: usize) -> Vec<u32> {
         let mut ids = Vec::with_capacity(32.min(limit));

@@ -3,7 +3,6 @@ use crate::{
     CODE_MODEL, MODEL, SearchModel,
     models::{BasePassage, CodePassage},
 };
-use anyhow::Context;
 use laravel::Result;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -57,6 +56,9 @@ pub struct Hit {
     pub start_line: usize,
     pub end_line: usize,
     pub text: String,
+    pub source_sha256: String,
+    pub start_byte: Option<i64>,
+    pub end_byte: Option<i64>,
     pub signature: String,
     /// One-based declaration line; zero for passages without a declaration.
     pub declaration_line: usize,
@@ -72,6 +74,8 @@ pub struct Hit {
 pub struct SearchResult {
     pub hits: Vec<Hit>,
     pub elapsed_us: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<crate::registered_root::Snapshot>,
 }
 
 #[derive(Debug, Serialize)]
@@ -130,12 +134,15 @@ struct PassageHitRow {
     start_line: i64,
     end_line: i64,
     text: String,
+    start_byte: Option<i64>,
+    end_byte: Option<i64>,
     signature: String,
     declaration_line: i64,
 }
 
 async fn load_hits(
     table: &'static str,
+    model: &str,
     keys: Vec<i64>,
     mode: Ranking,
     query: &str,
@@ -154,12 +161,29 @@ async fn load_hits(
             "start_line",
             "end_line",
             "text",
+            "start_byte",
+            "end_byte",
             "signature",
             "declaration_line",
         ])
         .filter(laravel::db::col("id").is_in(keys.clone()))
         .get::<PassageHitRow>()
         .await?;
+    #[derive(laravel::db::FromRow)]
+    struct SourceDigest {
+        path: String,
+        source_sha256: String,
+    }
+    let paths: Vec<_> = rows.iter().map(|row| row.path.clone()).collect();
+    let digests: HashMap<_, _> = laravel::db::table("files")
+        .select(["path", "source_sha256"])
+        .filter(laravel::db::col("model").eq(model))
+        .filter(laravel::db::col("path").is_in(paths))
+        .get::<SourceDigest>()
+        .await?
+        .into_iter()
+        .map(|file| (file.path, file.source_sha256))
+        .collect();
     // SQL membership does not preserve Laravel Search's key order.
     let mut passages: HashMap<_, _> = rows.into_iter().map(|row| (row.id, row)).collect();
     Ok(keys
@@ -177,6 +201,9 @@ async fn load_hits(
                 details.match_identifiers(query, &passage.symbol, &passage.signature);
             }
             Hit {
+                source_sha256: digests.get(&passage.path).cloned().unwrap_or_default(),
+                start_byte: passage.start_byte,
+                end_byte: passage.end_byte,
                 handle: crate::evidence::handle(
                     passage.id,
                     &passage.path,
@@ -194,9 +221,15 @@ async fn load_hits(
                 signature: passage.signature,
                 declaration_line: passage.declaration_line as usize,
                 score: 1.0 / rank as f64,
+                lexical_rank: explanation
+                    .as_ref()
+                    .and_then(|details| details.lexical_rank)
+                    .or_else(|| (mode == Ranking::Lexical).then_some(rank)),
+                semantic_rank: explanation
+                    .as_ref()
+                    .and_then(|details| details.semantic_rank)
+                    .or_else(|| (mode == Ranking::Semantic).then_some(rank)),
                 explanation,
-                lexical_rank: (mode == Ranking::Lexical).then_some(rank),
-                semantic_rank: (mode == Ranking::Semantic).then_some(rank),
             }
         })
         .collect())
@@ -236,21 +269,24 @@ impl SearchIndex {
             .iter()
             .map(|kind| kind.name().to_owned())
             .collect();
-        let root = options
-            .root
-            .map(|root| {
-                Path::new(root)
-                    .canonicalize()
-                    .with_context(|| format!("resolving source root {root}"))
-                    .map(|path| path.to_string_lossy().into_owned())
-            })
-            .transpose()?;
         // Hybrid search obtains lexical and vector candidates before hydration.
         // All three reads must see the same generation during a refresh.
-        let hits = laravel::db::transaction(async |tx| {
+        let (hits, snapshot) = laravel::db::transaction(async |tx| {
             tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 .statement()
                 .await?;
+            let snapshot = if let Some(root) = options.root {
+                let snapshot =
+                    crate::registered_root::status_in(tx, &self.model_name, Path::new(root))
+                        .await?;
+                if !snapshot.registered {
+                    laravel::abort!(422, format!("root is not registered: {root}"));
+                }
+                Some(snapshot)
+            } else {
+                None
+            };
+            let root = snapshot.as_ref().map(|snapshot| snapshot.root.as_str());
             if mode != Ranking::Lexical {
                 let encoder = laravel::resolve::<crate::services::Encoder>().await?;
                 let model = encoder.load_indexed().await?;
@@ -264,26 +300,29 @@ impl SearchIndex {
             let (keys, explanations) =
                 crate::ranked_search::capture(options.explain, rerank, async {
                     let keys = if self.model_name == MODEL {
-                        ranked_keys!(BasePassage, query, limit, mode, &kinds, root.as_deref())
+                        ranked_keys!(BasePassage, query, limit, mode, &kinds, root)
                     } else {
-                        ranked_keys!(CodePassage, query, limit, mode, &kinds, root.as_deref())
+                        ranked_keys!(CodePassage, query, limit, mode, &kinds, root)
                     };
                     Ok::<_, laravel::Error>(keys)
                 })
                 .await;
-            load_hits(
+            let hits = load_hits(
                 crate::store::passage_table(&self.model_name)?,
+                &self.model_name,
                 keys?,
                 mode,
                 query,
                 explanations,
             )
-            .await
+            .await?;
+            Ok((hits, snapshot))
         })
         .await?;
         Ok(SearchResult {
             hits,
             elapsed_us: start.elapsed().as_micros(),
+            snapshot,
         })
     }
 
@@ -322,46 +361,136 @@ impl SearchIndex {
         let candidates = self
             .search_with_options(query, (limit * 6).clamp(32, 1000), mode, options)
             .await?;
-        let mut result = ContextResult {
-            budget,
-            used_tokens: 0,
-            context: String::new(),
-            sources: Vec::new(),
+        let tokenizer = tokenizer.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            assemble_context(candidates.hits, budget, limit, &tokenizer)
+        })
+        .await??)
+    }
+}
+
+fn assemble_context(
+    hits: Vec<Hit>,
+    budget: usize,
+    limit: usize,
+    tokenizer: &SearchModel,
+) -> anyhow::Result<ContextResult> {
+    let mut result = ContextResult {
+        budget,
+        used_tokens: 0,
+        context: String::new(),
+        sources: Vec::new(),
+    };
+    let mut seen = HashSet::new();
+    let mut independent_prefix = true;
+    for hit in hits {
+        let key = hit.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if seen.contains(&key) {
+            continue;
+        }
+        let old_len = result.context.len();
+        if old_len > 0 {
+            result.context.push_str("\n\n");
+        }
+        result.context.push_str(&format!(
+            "{}:{}-{} [{}] {}\n{}",
+            hit.path, hit.start_line, hit.end_line, hit.kind, hit.symbol, hit.text
+        ));
+        let section = &result.context[old_len..];
+        let independent = independent_prefix && tokenizer.independent_section(section);
+        let used = if independent {
+            result.used_tokens + tokenizer.tokens(section)?
+        } else {
+            tokenizer.tokens(&result.context)?
         };
-        let mut seen = HashSet::new();
-        for hit in candidates.hits {
-            let key = hit.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if seen.contains(&key) {
-                continue;
-            }
-            let old_len = result.context.len();
-            if old_len > 0 {
-                result.context.push_str("\n\n");
-            }
-            result.context.push_str(&format!(
-                "{}:{}-{} [{}] {}\n{}",
-                hit.path, hit.start_line, hit.end_line, hit.kind, hit.symbol, hit.text
-            ));
-            let used = tokenizer.tokens(&result.context)?;
-            if used > budget {
-                result.context.truncate(old_len);
-                continue;
-            }
-            seen.insert(key);
-            result.used_tokens = used;
-            result.sources.push(ContextSource {
-                handle: hit.handle,
-                root: hit.root,
-                path: hit.path,
-                start_line: hit.start_line,
-                end_line: hit.end_line,
-                kind: hit.kind,
-                symbol: hit.symbol,
-            });
-            if result.sources.len() == limit {
-                break;
+        if used > budget {
+            result.context.truncate(old_len);
+            continue;
+        }
+        independent_prefix = independent;
+        seen.insert(key);
+        result.used_tokens = used;
+        result.sources.push(ContextSource {
+            handle: hit.handle,
+            root: hit.root,
+            path: hit.path,
+            start_line: hit.start_line,
+            end_line: hit.end_line,
+            kind: hit.kind,
+            symbol: hit.symbol,
+        });
+        if result.sources.len() == limit {
+            break;
+        }
+    }
+    let exact = tokenizer.tokens(&result.context)?;
+    anyhow::ensure!(
+        exact == result.used_tokens && exact <= budget,
+        "inconsistent context token count"
+    );
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires both indexed models"]
+    fn section_counts_match_whole_context_at_budget_boundaries() -> anyhow::Result<()> {
+        let samples = ["Café δ", "[SEP] punctuation", "東京 [PAD]", "tail", "tail"];
+        let hits = || {
+            samples
+                .iter()
+                .enumerate()
+                .map(|(i, text)| Hit {
+                    source_sha256: String::new(),
+                    start_byte: None,
+                    end_byte: None,
+                    path: "a.rs".into(),
+                    start_line: i + 1,
+                    end_line: i + 1,
+                    kind: "code".into(),
+                    symbol: "λ".into(),
+                    text: text.to_string(),
+                    handle: i.to_string(),
+                    root: String::new(),
+                    signature: String::new(),
+                    declaration_line: 0,
+                    score: 0.0,
+                    lexical_rank: None,
+                    semantic_rank: None,
+                    explanation: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for name in [MODEL, CODE_MODEL] {
+            let model = SearchModel::load(name, &crate::search_model_dir(name)?)?;
+            for budget in 0..=100 {
+                let mut expected = String::new();
+                let mut seen = HashSet::new();
+                for hit in hits() {
+                    if seen.contains(&hit.text) {
+                        continue;
+                    }
+                    let mut candidate = expected.clone();
+                    if !candidate.is_empty() {
+                        candidate.push_str("\n\n");
+                    }
+                    candidate.push_str(&format!(
+                        "a.rs:{}-{} [code] λ\n{}",
+                        hit.start_line, hit.end_line, hit.text
+                    ));
+                    if model.tokens(&candidate)? <= budget {
+                        expected = candidate;
+                        seen.insert(hit.text);
+                    }
+                }
+                let actual = assemble_context(hits(), budget, 10, &model)?;
+                assert_eq!(actual.context, expected, "{name}, budget {budget}");
+                assert_eq!(actual.used_tokens, model.tokens(&expected)?);
             }
         }
-        Ok(result)
+        Ok(())
     }
 }

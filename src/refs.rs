@@ -2,7 +2,7 @@
 use crate::evidence;
 use laravel::Result;
 use serde::Serialize;
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, path::Path};
 
 #[derive(Debug, Serialize)]
 pub struct Reference {
@@ -67,6 +67,16 @@ fn exact(line: &str, literal: &str) -> bool {
 
 /// One entry per matching source line and passage kind. The limit applies to each group.
 pub async fn refs(model: &str, literal: &str, limit: usize) -> Result<References> {
+    refs_in_root(model, literal, limit, None).await
+}
+
+/// Apply the selected root before matching rows and per-kind truncation.
+pub async fn refs_in_root(
+    model: &str,
+    literal: &str,
+    limit: usize,
+    root: Option<&Path>,
+) -> Result<References> {
     crate::require!(
         !literal.trim().is_empty() && !literal.contains(['\n', '\r', '\0']),
         "provide a non-empty single-line literal"
@@ -76,15 +86,19 @@ pub async fn refs(model: &str, literal: &str, limit: usize) -> Result<References
         "limit must be between 1 and 1000"
     );
     let mut tx = evidence::snapshot().await?;
+    let root = match root {
+        Some(root) => Some(crate::registered_root::resolve(&mut tx, model, root).await?),
+        None => None,
+    };
     let mut batches = evidence::RowBatches::open(
         &mut tx,
         model,
         "SELECT id,path,kind,start_line,end_line,text,
                 count(*) OVER (PARTITION BY kind ORDER BY path,start_line,end_line,id
                                ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) - 1 AS remaining
-         FROM {passages} WHERE strpos(text,$1)>0
+         FROM {passages} WHERE strpos(text,$1)>0 AND ($2::text IS NULL OR root=$2)
          ORDER BY kind,path,start_line,end_line,id",
-        &[literal.into()],
+        &[literal.into(), root.as_deref().into()],
     )
     .await?;
     let mut groups = BTreeMap::<String, ReferenceGroup>::new();

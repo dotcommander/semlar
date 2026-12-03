@@ -14,6 +14,7 @@ use laravel::db::{AnyQuery, sqlx::AssertSqlSafe};
 use laravel::model::row;
 use laravel::{db, search};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
@@ -37,6 +38,14 @@ pub struct RefreshStats {
     pub total_files: usize,
     pub total_passages: usize,
     pub model_identity: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ForgetStats {
+    pub root: String,
+    pub roots: usize,
+    pub files: usize,
+    pub passages: usize,
 }
 
 /// Fields that must agree before a refreshed passage can retain its citation.
@@ -113,6 +122,30 @@ pub fn identifier_words(text: &str) -> String {
 /// Empty roots refresh every root registered for this model. A model advisory
 /// lock serializes refreshes before reading the committed generation.
 pub async fn refresh(roots: &[PathBuf], model: &SearchModel) -> Result<RefreshStats> {
+    refresh_with_options(roots, model, false).await
+}
+
+/// Notes-only registration remains attached to its root on future refreshes.
+pub async fn refresh_with_options(
+    roots: &[PathBuf],
+    model: &SearchModel,
+    notes_only: bool,
+) -> Result<RefreshStats> {
+    refresh_with_admission(roots, model, notes_only, None).await
+}
+
+/// Admission changes apply only to explicitly named roots. Refreshing all roots
+/// reuses each registration's existing file selection and ignore policy.
+pub async fn refresh_with_admission(
+    roots: &[PathBuf],
+    model: &SearchModel,
+    notes_only: bool,
+    include_ignored: Option<bool>,
+) -> Result<RefreshStats> {
+    require!(
+        !roots.is_empty() || (!notes_only && include_ignored.is_none()),
+        "admission flags require at least one explicit root directory"
+    );
     // Laravel Search resolves this singleton when it embeds a sync batch.
     // Cache keys and generation metadata must describe that same encoder.
     let encoder = laravel::resolve::<crate::services::Encoder>().await?;
@@ -134,7 +167,7 @@ pub async fn refresh(roots: &[PathBuf], model: &SearchModel) -> Result<RefreshSt
             db::query!("SELECT pg_advisory_xact_lock(hashtextextended({name}, 7319))")
                 .select()
                 .await?;
-            refresh_in(&requested, model, name, table).await
+            refresh_in(&requested, model, name, table, notes_only, include_ignored).await
         })
         .await
     })
@@ -142,11 +175,102 @@ pub async fn refresh(roots: &[PathBuf], model: &SearchModel) -> Result<RefreshSt
     Ok(result)
 }
 
+/// Retire one registered root without consulting source files or loading a model.
+/// The model's refresh lock protects both registration and passage retirement.
+/// A repeated removal returns zero counts.
+pub async fn forget(name: &str, root: &Path) -> Result<ForgetStats> {
+    let table = passage_table(name)?;
+    let requested = root
+        .to_str()
+        .context("index roots must be valid UTF-8 paths")?
+        .to_owned();
+    search::without_syncing(async || {
+        db::transaction(async |_| {
+            db::query!("SELECT pg_advisory_xact_lock(hashtextextended({name}, 7319))")
+                .select()
+                .await?;
+            let registered: BTreeSet<String> = SourceRoot::query()
+                .filter(SourceRoot::model.eq(name))
+                .pluck(SourceRoot::path)
+                .await?
+                .into_iter()
+                .collect();
+            let resolved = if registered.contains(&requested) {
+                requested
+            } else {
+                let path = root.canonicalize().or_else(|_| {
+                    if root.is_absolute() {
+                        Ok(root.to_owned())
+                    } else {
+                        std::env::current_dir().map(|cwd| cwd.join(root))
+                    }
+                })?;
+                path.to_str()
+                    .context("index roots must be valid UTF-8 paths")?
+                    .to_owned()
+            };
+            let mut stats = ForgetStats {
+                root: resolved.clone(),
+                ..Default::default()
+            };
+            if !registered.contains(&resolved) {
+                return Ok(stats);
+            }
+            let mut after = 0_i64;
+            loop {
+                let passages = query(format!(
+                    "SELECT id,path,root,symbol,kind,start_line,end_line,text,content_hash,signature,declaration_line FROM {table} WHERE root=$1 AND id>$2 ORDER BY id LIMIT 256"
+                ))?
+                .bind(&resolved)
+                .bind(after)
+                .select_as::<StoredPassage>()
+                .await?;
+                if passages.is_empty() {
+                    break;
+                }
+                for passage in passages {
+                    after = passage.id;
+                    retire(name, table, &passage).await?;
+                    stats.passages += 1;
+                }
+            }
+            // Also clear any stale edge rows for this root before unregistering it.
+            CallRelationship::query()
+                .filter(CallRelationship::model.eq(name))
+                .filter(CallRelationship::root.eq(&resolved))
+                .delete()
+                .await?;
+            stats.files = SourceFile::query()
+                .filter(SourceFile::model.eq(name))
+                .filter(SourceFile::root.eq(&resolved))
+                .delete()
+                .await? as usize;
+            stats.roots = SourceRoot::query()
+                .filter(SourceRoot::model.eq(name))
+                .filter(SourceRoot::path.eq(&resolved))
+                .delete()
+                .await? as usize;
+            trim_history(name).await?;
+            Ok(stats)
+        })
+        .await
+    })
+    .await
+}
+
+#[derive(laravel::db::FromRow)]
+struct RootAdmission {
+    notes_only: bool,
+    include_ignored: bool,
+}
+
 async fn refresh_in(
     requested: &BTreeSet<String>,
     model: &SearchModel,
     name: &str,
     table: &str,
+    notes_only: bool,
+    include_ignored: Option<bool>,
 ) -> Result<RefreshStats> {
     let registered: BTreeSet<String> = SourceRoot::query()
         .filter(SourceRoot::model.eq(name))
@@ -179,18 +303,22 @@ async fn refresh_in(
     for root in selected {
         require!(
             Path::new(&root).is_dir(),
-            "indexed root is unavailable: {root}"
+            "indexed root is unavailable: {root}. Restore it or run semlar forget with its registered path"
         );
-        SourceRoot::upsert(
-            [row!(SourceRoot {
-                model: name,
-                path: root.clone()
-            })],
-            [SourceRoot::model, SourceRoot::path],
-            [SourceRoot::path],
+        let admission = db::query!(
+            "INSERT INTO roots (model,path,notes_only,include_ignored)
+             VALUES ({name},{root},{notes_only},COALESCE({include_ignored}::boolean,false))
+             ON CONFLICT (model,path) DO UPDATE SET
+                 notes_only = roots.notes_only OR EXCLUDED.notes_only,
+                 include_ignored = COALESCE({include_ignored}::boolean,roots.include_ignored)
+             RETURNING notes_only,include_ignored"
         )
-        .await?;
-        refresh_root(&root, model, name, table, rebuild, &mut stats).await?;
+        .select_one_as::<RootAdmission>()
+        .await?
+        .context("registering root admission")?;
+        refresh_root(&root, model, name, table, rebuild, admission, &mut stats).await?;
+        let identity = model.identity();
+        db::query!("UPDATE roots SET generation=nextval('root_generations')::text,model_identity={identity},chunker_version={CHUNK_VERSION} WHERE model={name} AND path={root}").statement().await?;
     }
     for (key, value) in [
         ("model_identity", model.identity()),
@@ -215,9 +343,14 @@ async fn refresh_in(
         .scalar::<i64>()
         .await?
         .unwrap_or(0) as usize;
+    trim_history(name).await?;
+    Ok(stats)
+}
+
+async fn trim_history(name: &str) -> Result<()> {
     let limit = HISTORY_LIMIT as i64;
     db::query!("DELETE FROM passage_history WHERE model={name} AND sequence NOT IN (SELECT sequence FROM passage_history WHERE model={name} ORDER BY sequence DESC LIMIT {limit})").delete().await?;
-    Ok(stats)
+    Ok(())
 }
 
 fn canonical_root(root: &Path) -> anyhow::Result<String> {
@@ -253,28 +386,44 @@ async fn refresh_root(
     name: &str,
     table: &str,
     rebuild: bool,
+    admission: RootAdmission,
     stats: &mut RefreshStats,
 ) -> Result<()> {
     #[derive(laravel::db::FromRow)]
     struct FileHash {
         path: String,
         hash: String,
+        source_sha256: String,
     }
     let mut remaining: BTreeMap<_, _> =
-        db::query!("SELECT path,hash FROM files WHERE model={name} AND root={root}")
+        db::query!("SELECT path,hash,source_sha256 FROM files WHERE model={name} AND root={root}")
             .select_as::<FileHash>()
             .await?
             .into_iter()
-            .map(|file| (file.path, file.hash))
+            .map(|file| (file.path, (file.hash, file.source_sha256)))
             .collect();
+    let RootAdmission {
+        notes_only,
+        include_ignored,
+    } = admission;
     let mut unchanged_paths = Vec::new();
     let mut walker = WalkBuilder::new(root);
+    if include_ignored {
+        // The root owner explicitly admits files excluded by ignore rules.
+        walker
+            .ignore(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .parents(false);
+    }
     walker
         .follow_links(false)
         .require_git(false)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             !entry.file_type().is_some_and(|kind| kind.is_symlink())
-                && !(entry.depth() > 0
+                && !(!include_ignored
+                    && entry.depth() > 0
                     && entry.file_type().is_some_and(|kind| kind.is_dir())
                     && matches!(
                         entry.file_name().to_str(),
@@ -293,6 +442,12 @@ async fn refresh_root(
         let entry = entry.with_context(|| format!("walking indexed root {root}"))?;
         if !entry.file_type().is_some_and(|kind| kind.is_file())
             || !passages::supported(entry.path())
+            || (notes_only
+                && !entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("txt")))
         {
             continue;
         }
@@ -300,13 +455,18 @@ async fn refresh_root(
             .path()
             .to_str()
             .context("indexed source path must be valid UTF-8")?;
-        let text = fs::read_to_string(entry.path())
-            .with_context(|| format!("reading indexed source {path}"))?;
+        let text = match fs::read_to_string(entry.path()) {
+            Ok(text) if notes_only && text.as_bytes().contains(&0) => continue,
+            Ok(text) => text,
+            Err(err) if notes_only && err.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(err) => Err(err).with_context(|| format!("reading indexed source {path}"))?,
+        };
         let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
         stats.files += 1;
-        if let Some((stored_path, previous_hash)) = remaining.remove_entry(path)
+        if let Some((stored_path, (previous_hash, previous_sha256))) = remaining.remove_entry(path)
             && !rebuild
             && previous_hash == hash
+            && !previous_sha256.is_empty()
         {
             stats.unchanged_files += 1;
             unchanged_paths.push(stored_path);
@@ -314,15 +474,24 @@ async fn refresh_root(
         }
         let extracted = passages::extract(entry.path(), &text, &|text| model.tokens(text))
             .with_context(|| format!("extracting passages from {path}"))?;
+        let source_sha256 = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         SourceFile::upsert(
             [row!(SourceFile {
                 model: name,
                 path,
                 root,
-                hash
+                hash,
+                source_sha256
             })],
             [SourceFile::model, SourceFile::path],
-            [SourceFile::root, SourceFile::hash],
+            [
+                SourceFile::root,
+                SourceFile::hash,
+                SourceFile::source_sha256,
+            ],
         )
         .await?;
         let old = stored_passages(table, path).await?;
@@ -387,6 +556,16 @@ async fn refresh_root(
                 id
             };
             retained.insert(id);
+            // Offsets belong to the exact source version, including retained
+            // passages whose text and lines survived an earlier-byte edit.
+            query(format!(
+                "UPDATE {table} SET start_byte=$2,end_byte=$3 WHERE id=$1"
+            ))?
+            .bind(id)
+            .bind(passage.start_byte as i64)
+            .bind(passage.end_byte as i64)
+            .statement()
+            .await?;
             for call in passage.calls {
                 CallRelationship::upsert(
                     [row!(CallRelationship {

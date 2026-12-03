@@ -1,4 +1,4 @@
-//! Find likely counterparts using committed vectors, without loading a model.
+//! Rank passages in another root by their stored vector similarity.
 use crate::{
     evidence::{self, Evidence, TestReference},
     store,
@@ -45,30 +45,13 @@ pub async fn analog(
     );
     let mut tx = evidence::snapshot().await?;
     let (source, _) = evidence::validated(&mut tx, model, handle).await?;
-    let requested = target_root
-        .to_str()
-        .context("target root must be valid UTF-8")?;
-    let target_root = if registered(&mut tx, model, requested).await? {
-        requested.to_owned()
-    } else {
-        let canonical = target_root
-            .canonicalize()
-            .with_context(|| format!("target root is not registered: {requested}"))?;
-        let canonical = canonical
-            .to_str()
-            .context("target root must be valid UTF-8")?;
-        crate::require!(
-            registered(&mut tx, model, canonical).await?,
-            "target root is not registered: {requested}"
-        );
-        canonical.to_owned()
-    };
+    let target_root = crate::registered_root::resolve(&mut tx, model, target_root).await?;
     crate::require!(
         source.root != target_root,
         "target root must differ from the source root"
     );
     crate::require!(
-        registered(&mut tx, model, &source.root).await?,
+        crate::registered_root::contains(&mut tx, model, &source.root).await?,
         "source root is no longer registered"
     );
     let id = evidence::parse_handle(handle)?;
@@ -157,17 +140,6 @@ pub async fn analog(
     })
 }
 
-async fn registered(tx: &mut AnyTransaction<'_>, model: &str, path: &str) -> Result<bool> {
-    Ok(!evidence::rows(
-        tx,
-        model,
-        "SELECT path FROM roots WHERE model=$1 AND path=$2",
-        &[model.into(), path.into()],
-    )
-    .await?
-    .is_empty())
-}
-
 fn words(text: &str) -> BTreeSet<String> {
     store::identifier_words(text)
         .split_whitespace()
@@ -212,10 +184,10 @@ impl fmt::Display for AnalogResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "Source")?;
         display_evidence(f, &self.source)?;
-        writeln!(f, "\nLikely counterparts in {}", self.target_root)?;
         writeln!(
             f,
-            "Similarity is a retrieval clue, not proof of equivalent behavior."
+            "\nPassages ranked by cosine similarity in {}",
+            self.target_root
         )?;
         if self.matches.is_empty() {
             writeln!(f, "No positively similar indexed passages.")?;

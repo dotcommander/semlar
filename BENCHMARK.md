@@ -2,6 +2,8 @@
 
 Measured on an Apple M2 Max running macOS 27.2.1 with PostgreSQL 18.7 on December 2, 2026. The repaired application recovered the 0.1 file and passage hit counts in five model/mode combinations. Code hybrid matched its 28 file hits and returned 21 passage hits against 0.1's 22. For the remaining question, `rust-anything-24`, the correct file ranked first and the passage containing the cycle guard ranked seventh.
 
+These dated measurements cover code retrieval and the embedding benchmarks below. For current document-collection commands and citation semantics, see the [command guide](docs/commands.md).
+
 The frozen sibling `sem` benchmark has thirty questions and 130 source files across Go sem, Laravel for Rust, and rust-anything. The manifest SHA-256 is `209502a869cc41ff213a933eb3e586253aced3aa17bceab5700a418ba68413c1`. Every input hash matched. Each version indexed 123 files with its ordinary source filters, producing 6,114 base-model passages and 6,011 code-model passages.
 
 A file hit means one of the first five results names an accepted source file. A passage hit also requires its reported line range to contain an accepted anchor line. The questions and anchors were frozen before scoring. Their relevance judgments cover a bounded set of accepted answers.

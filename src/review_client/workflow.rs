@@ -17,6 +17,9 @@ use std::{
 pub struct ReviewResult {
     pub context: String,
     pub sources: Vec<ReviewSource>,
+    pub status: &'static str,
+    pub hunks: Vec<HunkCoverage>,
+    pub patch_sources: Vec<PatchEvidence>,
     pub unmatched_hunks: Vec<UnmatchedHunk>,
     pub used_tokens: usize,
     pub budget: usize,
@@ -37,7 +40,57 @@ pub struct ReviewSource {
 }
 
 #[derive(Debug, Serialize)]
+pub struct HunkCoverage {
+    pub hunk: usize,
+    pub path: String,
+    pub new_start: usize,
+    pub new_count: usize,
+    pub status: &'static str,
+    pub index_handles: Vec<String>,
+    pub patch_handle: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PatchEvidence {
+    pub handle: String,
+    pub hunk: usize,
+    pub path: String,
+    pub text: String,
+}
+
+impl PatchEvidence {
+    fn new(patch: &str, digest: &blake3::Hash, ordinal: usize, hunk: &Hunk) -> Self {
+        Self {
+            handle: format!("patch1-{digest}-{ordinal}"),
+            hunk: ordinal,
+            path: hunk.path.clone(),
+            text: patch[hunk.bytes.clone()].to_owned(),
+        }
+    }
+}
+
+/// Recover an exact unified hunk from the original patch, independent of the index.
+pub fn resolve_patch(patch: &str, handle: &str) -> Result<PatchEvidence> {
+    let digest = blake3::hash(patch.as_bytes());
+    let ordinal: usize = handle
+        .strip_prefix(&format!("patch1-{digest}-"))
+        .context("citation does not match the supplied patch")?
+        .parse()
+        .context("invalid patch hunk number")?;
+    let hunks = parse(patch)?;
+    let hunk = ordinal
+        .checked_sub(1)
+        .and_then(|i| hunks.get(i))
+        .context("patch hunk does not exist")?;
+    let source = PatchEvidence::new(patch, &digest, ordinal, hunk);
+    ensure!(source.handle == handle, "invalid patch citation");
+    Ok(source)
+}
+
+#[derive(Debug, Serialize)]
 pub struct UnmatchedHunk {
+    pub hunk: usize,
     pub path: String,
     pub new_start: usize,
     pub new_count: usize,
@@ -46,6 +99,7 @@ pub struct UnmatchedHunk {
 
 #[derive(Debug)]
 struct Hunk {
+    bytes: std::ops::Range<usize>,
     path: String,
     deleted: bool,
     start: usize,
@@ -216,8 +270,10 @@ pub async fn review_context(
     let mut selected = BTreeMap::<String, usize>::new();
     let mut targets = BTreeSet::<(String, String, String, usize)>::new();
     let mut current_file: Option<FileReview> = None;
-    for (hunk, matching) in hunks.iter().zip(&matches) {
+    let mut direct_handles = vec![BTreeSet::new(); hunks.len()];
+    for (i, (hunk, matching)) in hunks.iter().zip(&matches).enumerate() {
         let reject = |reason: &str| UnmatchedHunk {
+            hunk: i + 1,
             path: hunk.path.clone(),
             new_start: hunk.start,
             new_count: hunk.count,
@@ -270,7 +326,15 @@ pub async fn review_context(
         };
         let passages = &review.passages;
         if !matches_new_side(review.verified.as_ref(), hunk, passages) {
-            unmatched.push(reject("index/diff mismatch: new-side added or context lines do not match verified indexed content; refresh the index for this diff"));
+            unmatched.push(reject("index/diff mismatch: new-side added or context lines differ from verified indexed content"));
+            continue;
+        }
+        if let Some(limitation) =
+            crate::passages::declaration_limitation(Path::new(&files[index].path))
+        {
+            unmatched.push(reject(&format!(
+                "no indexed enclosing declaration. {limitation}"
+            )));
             continue;
         }
         let mut missing = false;
@@ -284,6 +348,7 @@ pub async fn review_context(
                 })
                 .min_by_key(|(e, _)| (e.end_line - e.start_line, e.start_line, &e.handle));
             if let Some((e, declaration)) = passage {
+                direct_handles[i].insert(e.handle.clone());
                 targets.insert((
                     e.root.clone(),
                     e.path.clone(),
@@ -371,53 +436,146 @@ pub async fn review_context(
             }
         }
     }
+    tx.commit().await?;
     let total = candidates.len();
     let mut context = String::new();
     let mut sources = Vec::new();
-    for Candidate {
-        evidence: e,
-        reasons,
-    } in candidates
-    {
-        let reasons: Vec<_> = reasons.into_iter().collect();
-        let block = format!(
-            "### [{}] {}:{}-{} [{}] {}\nReason: {}\n{}\n\n",
-            e.handle,
-            e.path,
-            e.start_line,
-            e.end_line,
-            e.kind,
-            e.symbol,
-            reasons.join("; "),
-            e.text
-        );
-        let proposed = format!("{context}{block}");
-        if model.tokens(&proposed)? > budget {
-            continue;
+    let mut patch_sources = Vec::new();
+    let mut coverage = Vec::new();
+    let direct: BTreeSet<_> = direct_handles.iter().flatten().collect();
+    let (changed, related): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|c| direct.contains(&c.evidence.handle));
+    for candidate in changed {
+        render_index(candidate, &mut context, &mut sources, model, budget)?;
+    }
+    let rendered: BTreeSet<_> = sources.iter().map(|s| &s.handle).collect();
+    let mut gaps = unmatched.iter().peekable();
+    let digest = blake3::hash(patch.as_bytes());
+    let mut omitted_patches = 0;
+    for (i, (hunk, handles)) in hunks.iter().zip(&direct_handles).enumerate() {
+        let mut reason = gaps
+            .next_if(|gap| gap.hunk == i + 1)
+            .map(|gap| gap.reason.clone());
+        let index_handles: Vec<_> = handles
+            .iter()
+            .filter(|handle| rendered.contains(*handle))
+            .cloned()
+            .collect();
+        if index_handles.len() < handles.len() {
+            append_reason(
+                &mut reason,
+                "token budget omitted indexed declaration evidence",
+            );
         }
-        context = proposed;
-        sources.push(ReviewSource {
-            handle: e.handle,
-            root: e.root,
-            path: e.path,
-            symbol: e.symbol,
-            kind: e.kind,
-            start_line: e.start_line,
-            end_line: e.end_line,
-            reasons,
+        let mut patch_handle = None;
+        if reason.is_some() {
+            let source = PatchEvidence::new(patch, &digest, i + 1, hunk);
+            let proposed = format!(
+                "{context}### [{}] {} (supplied patch, hunk {})\n{}\n\n",
+                source.handle, source.path, source.hunk, source.text
+            );
+            if model.tokens(&proposed)? <= budget {
+                context = proposed;
+                patch_handle = Some(source.handle.clone());
+                patch_sources.push(source);
+            } else {
+                omitted_patches += 1;
+                append_reason(&mut reason, "token budget omitted the patch excerpt");
+            }
+        }
+        let status = if reason.is_none() {
+            "complete"
+        } else if patch_handle.is_some() || !index_handles.is_empty() {
+            "partial"
+        } else {
+            "unmatched"
+        };
+        coverage.push(HunkCoverage {
+            hunk: i + 1,
+            path: hunk.path.clone(),
+            new_start: hunk.start,
+            new_count: hunk.count,
+            status,
+            index_handles,
+            patch_handle,
+            reason,
         });
     }
+    for candidate in related {
+        render_index(candidate, &mut context, &mut sources, model, budget)?;
+    }
+    let status = if coverage.iter().all(|h| h.status == "complete") {
+        "complete"
+    } else if coverage.iter().all(|h| h.status == "unmatched") {
+        "unmatched"
+    } else {
+        "partial"
+    };
     let used_tokens = model.tokens(&context)?;
-    let omitted_sources = total - sources.len();
-    tx.commit().await?;
+    let omitted_sources = total - sources.len() + omitted_patches;
     Ok(ReviewResult {
         context,
         sources,
+        status,
+        hunks: coverage,
+        patch_sources,
         unmatched_hunks: unmatched,
         used_tokens,
         budget,
         omitted_sources,
     })
+}
+
+fn append_reason(reason: &mut Option<String>, detail: &str) {
+    match reason {
+        Some(reason) => {
+            reason.push_str(". ");
+            reason.push_str(detail);
+        }
+        None => *reason = Some(detail.to_owned()),
+    }
+}
+
+fn render_index(
+    candidate: Candidate,
+    context: &mut String,
+    sources: &mut Vec<ReviewSource>,
+    model: &SearchModel,
+    budget: usize,
+) -> Result<()> {
+    let Candidate {
+        evidence: e,
+        reasons,
+    } = candidate;
+    let reasons: Vec<_> = reasons.into_iter().collect();
+    let block = format!(
+        "### [{}] {}:{}-{} [{}] {}\nReason: {}\n{}\n\n",
+        e.handle,
+        e.path,
+        e.start_line,
+        e.end_line,
+        e.kind,
+        e.symbol,
+        reasons.join("; "),
+        e.text
+    );
+    let proposed = format!("{context}{block}");
+    if model.tokens(&proposed)? > budget {
+        return Ok(());
+    }
+    *context = proposed;
+    sources.push(ReviewSource {
+        handle: e.handle,
+        root: e.root,
+        path: e.path,
+        symbol: e.symbol,
+        kind: e.kind,
+        start_line: e.start_line,
+        end_line: e.end_line,
+        reasons,
+    });
+    Ok(())
 }
 
 fn copy_evidence(e: &Evidence) -> Evidence {
@@ -671,6 +829,9 @@ fn display_path<'a>(old: &str, new: &'a str, repeated_header: bool) -> &'a str {
 
 fn parse(patch: &str) -> Result<Vec<Hunk>> {
     let lines: Vec<_> = patch.split_terminator('\n').collect();
+    let line_offsets: Vec<_> = std::iter::once(0)
+        .chain(patch.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
     let mut hunks = Vec::new();
     let mut path: Option<String> = None;
     let mut old_path: Option<String> = None;
@@ -678,7 +839,7 @@ fn parse(patch: &str) -> Result<Vec<Hunk>> {
     let mut git_header = "";
     let mut i = 0;
     while i < lines.len() {
-        let line = lines[i];
+        let line = lines[i].strip_suffix('\r').unwrap_or(lines[i]);
         if let Some(header) = line.strip_prefix("diff --git ") {
             git_header = header;
             path = None;
@@ -705,6 +866,7 @@ fn parse(patch: &str) -> Result<Vec<Hunk>> {
                 path = Some(display_path(old, &new, repeated).to_owned());
             }
         } else if line.starts_with("@@ ") {
+            let byte_start = line_offsets[i];
             let fields: Vec<_> = line.split_whitespace().collect();
             ensure!(
                 fields.len() >= 4 && fields[3] == "@@",
@@ -721,6 +883,7 @@ fn parse(patch: &str) -> Result<Vec<Hunk>> {
                 .context("unified hunk has no new-side file header")?;
             let deleted = file_path == "/dev/null";
             let mut hunk = Hunk {
+                bytes: byte_start..byte_start,
                 path: if deleted {
                     old_path.clone().unwrap_or_else(|| file_path.clone())
                 } else {
@@ -772,6 +935,13 @@ fn parse(patch: &str) -> Result<Vec<Hunk>> {
                 );
                 i += 1;
             }
+            if lines
+                .get(i)
+                .is_some_and(|line| line.trim_end_matches('\r') == "\\ No newline at end of file")
+            {
+                i += 1;
+            }
+            hunk.bytes.end = line_offsets.get(i).copied().unwrap_or(patch.len());
             hunks.push(hunk);
             continue;
         } else if line.starts_with("@@@") {
@@ -810,8 +980,20 @@ mod tests {
         matches_new_side(verified_text(file, passages).as_ref(), hunk, passages)
     }
 
+    #[test]
+    fn patch_citation_checks_full_digest_and_preserves_exact_hunk_bytes() {
+        let body = "@@ -2 +2 @@\r\n-old\r\n+new\r\n\\ No newline at end of file";
+        let patch = format!("--- a/f.py\r\n+++ b/f.py\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n{body}");
+        let handle = format!("patch1-{}-2", blake3::hash(patch.as_bytes()));
+        let evidence = resolve_patch(&patch, &handle).unwrap();
+        assert_eq!(evidence.path, "f.py");
+        assert_eq!(evidence.text, body);
+        assert!(resolve_patch(&patch.replace("-a", "-z"), &handle).is_err());
+    }
+
     fn single_line_hunk(line: usize, text: &str) -> Hunk {
         Hunk {
+            bytes: 0..0,
             path: "worker.rs".into(),
             deleted: false,
             start: line,

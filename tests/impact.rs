@@ -160,3 +160,24 @@ fn impact_rejects_invalid_stale_and_wrong_model_handles_and_handles_empty_result
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn impact_explains_text_only_language_capabilities() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("project")?;
+    fs::write(root.join("work.py"), "def python_marker(): pass\n")?;
+    fs::write(root.join("work.swift"), "func swift_marker() {}\n")?;
+    fixture.index(BASE, &[&root])?;
+    for query in ["python_marker", "swift_marker"] {
+        let search = fixture.json(BASE, &["search", query, "--mode", "lexical", "--json"])?;
+        let target = &array(&search, "hits")[0];
+        let output = fixture.output(BASE, &["impact", handle(target), "--json"], "")?;
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("Declaration and call-name indexing are unavailable")
+        );
+    }
+    Ok(())
+}

@@ -55,6 +55,7 @@ pub fn search_model_dir(name: &str) -> Result<PathBuf> {
 
 /// One immutable encoder shared by indexing and retrieval. Identity includes the
 /// exact asset bytes and the encoding conventions used to make vectors.
+#[derive(Clone)]
 pub struct SearchModel {
     model: StaticModel,
     kind: ModelKind,
@@ -131,6 +132,11 @@ impl SearchModel {
         } else {
             Ok(self.model.native_wordpiece_ids(text)?.len())
         }
+    }
+
+    pub(crate) fn independent_section(&self, text: &str) -> bool {
+        self.model
+            .independent_section(text, self.kind == ModelKind::Base)
     }
 
     pub fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {

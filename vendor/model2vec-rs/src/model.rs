@@ -777,6 +777,16 @@ impl StaticModel {
         Ok(self)
     }
 
+    /// Whether this section can be counted independently across a blank line.
+    /// Framed compatibility mode can reorder literal hits across sections;
+    /// custom native tokenizers may consume the separator itself.
+    pub fn independent_section(&self, text: &str, framed: bool) -> bool {
+        if framed {
+            return !crate::fast_wordpiece::contains_literal(text);
+        }
+        matches!(&self.inner.tokenizer.tokenization, Tokenization::WordPiece(wp) if wp.newline_separates_tokens)
+    }
+
     /// Go sem v1.4.0 compatibility for the pinned potion-base-32M tokenizer.
     pub fn wordpiece_framed_ids(
         &self,

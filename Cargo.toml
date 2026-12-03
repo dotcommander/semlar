@@ -1,9 +1,9 @@
 [package]
 name = "semlar"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Serve fast local text embeddings, search code and notes, trace diagnostics, and build cited review context"
+description = "Serve local text embeddings and retrieve cited passages from code and documents"
 license = "MIT"
 repository = "https://github.com/dotcommander/semlar"
 readme = "README.md"
@@ -18,8 +18,13 @@ name = "app"
 name = "semlar"
 path = "src/main.rs"
 
+[[bin]]
+name = "semlar-review"
+path = "src/bin/semlar-review.rs"
+
 [dependencies]
 blake3 = "1"
+sha2 = "0.11"
 ignore = "0.4"
 rayon = "1"
 laravel-rust = { version = "=0.1.4", default-features = false, features = ["database-postgres", "search"] }
@@ -36,9 +41,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
 unicode-general-category = "1"
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
 criterion = { version = "0.5", default-features = false }
 proptest = "1"
 

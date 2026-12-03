@@ -1,6 +1,6 @@
 <h1 align="center"><img src="docs/assets/semlar-logo.png" width="520" alt="Semlar"></h1>
 
-**Fast local embeddings for your apps. Cited code search for your repos.** Run one Semlar process and any app or script on your machine can turn text into vectors over HTTP. For code search, ask a question in your own words and jump to the lines that answer it.
+**Fast local embeddings for your apps. Cited search for code and document collections.** Run one Semlar process and any app or script on your machine can turn text into vectors over HTTP. For code search, ask a question in your own words and jump to the lines that answer it.
 
 ## Get embeddings for your app
 
@@ -32,11 +32,11 @@ In the Semlar checkout, index the repo once. Then ask a question in your own wor
 
 ```sh
 semlar index "$PWD"
-semlar search 'When do we encode texts in parallel?' --kind code --limit 1
+semlar search 'When do we encode texts in parallel?' --root "$PWD" --kind code --limit 1
 ```
 
 ```text
-src/search_model.rs:152-166 [code] ordered_batch  sem1-521-…
+src/search_model.rs:158-172 [code] ordered_batch  sem1-1497-…
     …
     if texts.len() < 8 {
         return texts.iter().map(|text| encode(text)).collect();
@@ -49,6 +49,19 @@ src/search_model.rs:152-166 [code] ordered_batch  sem1-521-…
 **The answer is eight texts.** Smaller batches run serially. You can open the file at that line or pass the full citation handle to `semlar get` to read the function again. Examples below use repo-relative paths and shorten long output with `…`. Handles depend on your index.
 
 New here? [Set up Semlar](#set-up-once), then run the search above.
+
+## Search a collection of notes
+
+With the database configured, register a folder of Markdown and plain-text records. Use its path on every query to keep results inside the collection.
+
+```sh
+semlar index --notes-only ./records
+semlar status --root ./records --json
+semlar search 'how do we restore a backup?' --root ./records --kind note --json
+semlar cluster --root ./records --kind note --threshold 0.80 --json
+```
+
+Scoped search returns the committed index generation, source digest, and byte and line ranges. Clustering groups similar passages for comparison. Each member keeps its own citation. After editing records, run the index command again to publish a fresh generation. [Command guide](docs/commands.md#work-with-more-than-one-project) · [HTTP snapshot and citations](docs/http.md#read-the-committed-index)
 
 ## You need
 
@@ -63,7 +76,7 @@ New here? [Set up Semlar](#set-up-once), then run the search above.
 From the Semlar checkout, install the CLI and download the default model.
 
 ```sh
-cargo install --locked --path . --root "$HOME/.local" --bin semlar
+cargo install --locked --path . --root "$HOME/.local" --bin semlar --bin semlar-review
 export PATH="$HOME/.local/bin:$PATH"
 ./scripts/setup-model
 ```
@@ -103,7 +116,7 @@ semlar trace 'cannot embed empty text'
 ```
 
 ```text
-src/search_model.rs:142  literal message
+src/search_model.rs:148  literal message
   Matched "cannot embed empty text"
   sem1-519-…
 …
@@ -116,32 +129,24 @@ The check also rejects whitespace-only input. That tells you which values to loo
 
 ### Give a reviewer the surrounding code
 
-Refresh the index after editing, then pipe your unstaged diff into Semlar. The token budget limits how much source you'll need to read or paste into a review.
+The companion CLI reads a unified diff and retrieves cited excerpts for its changed lines.
 
 ```sh
 semlar index "$PWD"
-git diff | semlar review-context --root "$PWD" --budget 1500
+git diff | semlar-review context --root "$PWD" --budget 1500
 ```
 
-Here is one excerpt from reviewing Semlar's 0.2 batch-encoder change.
-
-```text
-### [sem1-518-…] src/search_model.rs:92-94 [code] embed_batch
-Reason: changed new-side line 92; indexed enclosing declaration embed_batch; …
-pub fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        ordered_batch(texts, |text| self.embed(text))
-    }
-```
-
-The reviewer can see that `embed_batch` delegates to `ordered_batch` and follow the citation to check the implementation. To reproduce this historical example, use `git diff v0.1.0 v0.2.0 -- src/search_model.rs` as input and index the source at `v0.2.0`.
+For staged diffs, coverage and patch citations, see the [patch-review command guide](docs/commands.md#review-a-patch).
 
 ## Go further
 
-- [Command guide](docs/commands.md) — find callers, related tests, or code in another repo.
+- [Command guide](docs/commands.md) — find call-name matches, related tests, or similar code in another repo.
 - [HTTP API](docs/http.md) — search from an app or embed up to 256 texts at once.
 - [Setup guide](docs/setup.md) — use the code model or configure a different database.
 
 <a name="rebuild-an-index-from-01"></a>
+
+**Upgrading from 0.3.0?** [Migrate and refresh the existing index](docs/setup.md#upgrade-a-running-search-service).
 
 **Upgrading from 0.1?** Keep your SQLite database for old citations. [Rebuild the index in PostgreSQL](docs/setup.md#rebuild-an-index-from-01)
 

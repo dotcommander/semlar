@@ -15,6 +15,7 @@
 //! [`FastWordPiece::from_tokenizer`] so the caller falls back to the crate.
 
 mod sem;
+pub(crate) use sem::contains_literal;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -118,6 +119,7 @@ pub(crate) struct FastWordPiece {
     /// Added tokens matched as literal substrings of the raw text before
     /// normalization, longest match first.
     added_tokens: DoubleArrayTrie,
+    pub(crate) newline_separates_tokens: bool,
     /// First byte of every added token, so the scan skips byte positions
     /// that cannot start a match with one array lookup.
     added_token_first_bytes: [bool; 256],
@@ -262,6 +264,7 @@ impl FastWordPiece {
         for (content, _) in &added_tokens {
             added_token_first_bytes[content.as_bytes()[0] as usize] = true;
         }
+        let newline_separates_tokens = added_tokens.iter().all(|(text, _)| !text.contains('\n'));
         let added_tokens = DoubleArrayTrie::build(added_tokens.iter().map(|(k, id)| (k.as_bytes(), *id)).collect());
 
         let mut single_byte = [-1_i32; 128];
@@ -318,6 +321,7 @@ impl FastWordPiece {
             fixed_length,
             added_tokens,
             added_token_first_bytes,
+            newline_separates_tokens,
             id_bound,
         }
     }

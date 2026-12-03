@@ -5,6 +5,7 @@ use common::*;
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::Write,
     net::TcpListener,
     process::{Child, Command, Stdio},
     thread,
@@ -226,6 +227,7 @@ fn http_rejects_invalid_input_and_preserves_backend_error_status() -> Result<()>
             json!({"query": "worker", "mode": "unknown"}),
             json!({"query": "worker", "kinds": ["unknown"]}),
             json!({"query": "worker", "root": fixture.temp.path().join("missing")}),
+            json!({"query": "worker", "root": fixture.temp.path()}),
             json!({"query": "worker", "rerank": "yes"}),
         ] {
             let (status, error) = server.post(route, &body)?;
@@ -246,7 +248,7 @@ fn http_rejects_invalid_input_and_preserves_backend_error_status() -> Result<()>
 }
 
 #[test]
-#[ignore = "requires curl and all three pinned models"]
+#[ignore = "requires curl, base64 and all three pinned models"]
 fn batch_embeddings_preserve_order_and_wire_bits() -> Result<()> {
     let long = "many ".repeat(350);
     let texts = [
@@ -260,6 +262,13 @@ fn batch_embeddings_preserve_order_and_wire_bits() -> Result<()> {
         "tail",
     ];
     for (model, dim) in [(BASE, 512), (CODE, 256), (app::RETRIEVAL_MODEL, 512)] {
+        let token_counts = {
+            let tokenizer = app::SearchModel::load(model, &app::search_model_dir(model)?)?;
+            texts
+                .iter()
+                .map(|text| tokenizer.tokens(text))
+                .collect::<Result<Vec<_>>>()?
+        };
         let server = Server::embeddings(model)?;
         let health = Command::new("curl")
             .args(["-fsS", &format!("{}/health", server.origin)])
@@ -273,6 +282,32 @@ fn batch_embeddings_preserve_order_and_wire_bits() -> Result<()> {
         assert_eq!(json["model"], model);
         assert_eq!(json["dim"], dim);
         let expected: Vec<Vec<f32>> = serde_json::from_value(json["embeddings"].clone())?;
+        for (input, rows, tokens) in [
+            (json!(texts[0]), &expected[..1], token_counts[0]),
+            (json!(texts), expected.as_slice(), token_counts.iter().sum()),
+        ] {
+            let (status, result) = server.post(
+                "/v1/embeddings",
+                &json!({
+                    "input": input, "model": "text-embedding-3-small", "dimensions": dim
+                }),
+            )?;
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(result["model"], model);
+            assert_eq!(result["object"], "list");
+            assert_eq!(
+                result["usage"],
+                json!({"prompt_tokens": tokens, "total_tokens": tokens})
+            );
+            let entries = array(&result, "data");
+            assert_eq!(entries.len(), rows.len());
+            for (index, (entry, row)) in entries.iter().zip(rows).enumerate() {
+                assert_eq!(entry["index"], index);
+                assert_eq!(entry["object"], "embedding");
+                let vector: Vec<f32> = serde_json::from_value(entry["embedding"].clone())?;
+                assert_eq!(&vector, row);
+            }
+        }
         if model == app::RETRIEVAL_MODEL {
             // First eight coordinates for "Café δ" from Model2Vec 0.11.0.
             let reference = [
@@ -312,11 +347,126 @@ fn batch_embeddings_preserve_order_and_wire_bits() -> Result<()> {
             .output()?;
         assert!(output.status.success());
         assert_eq!(output.stdout, wire);
+        let (status, encoded) = server.post(
+            "/v1/embeddings",
+            &json!({
+                "input": texts, "encoding_format": "base64"
+            }),
+        )?;
+        assert_eq!(status, 200, "{encoded}");
+        let entries = array(&encoded, "data");
+        assert_eq!(entries.len(), texts.len());
+        for (index, bytes) in output
+            .stdout
+            .chunks_exact(dim * size_of::<f32>())
+            .enumerate()
+        {
+            let mut base64 = Command::new("base64")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            base64.stdin.take().unwrap().write_all(bytes)?;
+            let reference = base64.wait_with_output()?;
+            assert!(reference.status.success());
+            let padded: String = String::from_utf8(reference.stdout)?
+                .split_whitespace()
+                .collect();
+            assert_eq!(
+                entries[index],
+                json!({"object": "embedding", "index": index, "embedding": padded})
+            );
+        }
+
         let (status, _) = server.post(
             "/api/embed",
             &json!({"texts":["sample"],"format":"unknown"}),
         )?;
         assert_eq!(status, 422);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires curl"]
+fn indexed_endpoints_keep_cross_origin_reads_disabled() -> Result<()> {
+    let server = Server::embeddings(BASE)?;
+    // Validation responses also pass through the global CORS middleware and need no database.
+    for route in ["/api/search", "/api/context"] {
+        for method in ["OPTIONS", "POST"] {
+            let mut curl = Command::new("curl");
+            curl.args([
+                "-sS",
+                "--max-time",
+                "5",
+                "-D",
+                "-",
+                "-o",
+                "/dev/null",
+                "-X",
+                method,
+                "-H",
+                "Origin: https://client.example",
+                "-H",
+                "Content-Type: application/json",
+            ]);
+            if method == "OPTIONS" {
+                curl.args([
+                    "-H",
+                    "Access-Control-Request-Method: POST",
+                    "-H",
+                    "Access-Control-Request-Headers: content-type",
+                ]);
+            } else {
+                curl.args(["--data-binary", "{}"]);
+            }
+            let output = curl.arg(format!("{}{route}", server.origin)).output()?;
+            assert!(output.status.success());
+            let headers = String::from_utf8(output.stdout)?.to_ascii_lowercase();
+            if method == "POST" {
+                assert!(headers.lines().next().unwrap().contains("422"), "{headers}");
+            }
+            assert!(
+                !headers.contains("access-control-allow-origin:"),
+                "{headers}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires curl"]
+fn embeddings_reject_invalid_requests_with_openai_errors() -> Result<()> {
+    let server = Server::embeddings(BASE)?;
+    for body in [
+        json!({}),
+        json!({"input": ""}),
+        json!({"input": []}),
+        json!({"input": ["valid", " "]}),
+        json!({"input": "a\u{0}b"}),
+        json!({"input": vec!["x"; 257]}),
+        json!({"input": [1, 2]}),
+        json!({"input": [[1, 2]]}),
+        json!({"input": "x", "encoding_format": "binary"}),
+        json!({"input": "x", "encoding_format": {"base64": null}}),
+        json!({"input": "x", "dimensions": 256}),
+        json!({"input": "x", "model": 3}),
+        json!(["x"]),
+    ]
+    .into_iter()
+    .map(|body| body.to_string())
+    .chain(["{invalid".into()])
+    {
+        let (status, response) = server.raw_post("/v1/embeddings", &body)?;
+        assert_eq!(status, 400, "{body}: {response}");
+        let error = &response["error"];
+        assert_eq!(error["type"], "invalid_request_error");
+        assert!(error["message"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+    for name in ["", "unknown", "text-embedding-3-smal", "potion-typo"] {
+        let (status, body) = server.post("/v1/embeddings", &json!({"input":"x", "model":name}))?;
+        assert_eq!(status, 400, "{name:?}: {body}");
+        assert_eq!(body["error"]["param"], "model");
     }
     Ok(())
 }
@@ -464,5 +614,95 @@ fn chunk_accepts_inline_code_and_plain_text_on_the_retrieval_model() -> Result<(
     ] {
         assert_eq!(server.post("/api/chunk", &invalid)?.0, 422);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires curl and pinned base and retrieval assets"]
+fn embeddings_route_by_model_and_recover_when_assets_arrive() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let base = app::search_model_dir(BASE)?;
+    let retrieval = app::search_model_dir(app::RETRIEVAL_MODEL)?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_semlar"));
+    command
+        .env("XDG_DATA_HOME", data.path())
+        .env("SEMLAR_MODEL", BASE)
+        .env("SEMLAR_MODEL_DIR", &base)
+        .env("DATABASE_URL", "postgresql://127.0.0.1:1/unused");
+    let server = Server::launch(command)?;
+    let sample = "Café δ";
+    let request = json!({"input": sample, "model": app::RETRIEVAL_MODEL});
+    let (status, body) = server.post("/v1/embeddings", &request)?;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "model_unavailable");
+    let native = json!({"texts":[sample], "model": app::RETRIEVAL_MODEL});
+    assert_eq!(server.post("/api/embed", &native)?.0, 503);
+    let (status, default) = server.post(
+        "/v1/embeddings",
+        &json!({"input":sample,"model":"text-embedding-3-small"}),
+    )?;
+    assert_eq!(status, 200);
+    assert_eq!(default["model"], BASE);
+
+    let installed = data.path().join("sem-rs/models").join(app::RETRIEVAL_MODEL);
+    fs::create_dir_all(&installed)?;
+    for asset in ["model.safetensors", "tokenizer.json", "config.json"] {
+        fs::copy(retrieval.join(asset), installed.join(asset))?;
+    }
+    for (model, dir) in [(app::RETRIEVAL_MODEL, retrieval), (BASE, base)] {
+        let reference = app::SearchModel::load(model, &dir)?;
+        let expected = reference.embed_batch(&[sample.to_owned()])?;
+        let req = json!({"input":sample, "model":model});
+        let (status, body) = server.post("/v1/embeddings", &req)?;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], model);
+        let vector: Vec<f32> = serde_json::from_value(body["data"][0]["embedding"].clone())?;
+        assert_eq!(vector, expected[0]);
+
+        let req = json!({"texts":[sample],"model":model});
+        let (status, body) = server.post("/api/embed", &req)?;
+        assert_eq!(status, 200);
+        assert_eq!(body["model"], model);
+        let vector: Vec<f32> = serde_json::from_value(body["embeddings"][0].clone())?;
+        assert_eq!(vector, expected[0]);
+        for (endpoint, req) in [
+            ("/api/embed", req),
+            ("/v1/embeddings", json!({"input":sample,"model":model})),
+        ] {
+            let headers = Command::new("curl")
+                .args([
+                    "-fsS",
+                    "-D",
+                    "-",
+                    "-o",
+                    "/dev/null",
+                    "-H",
+                    "Content-Type: application/json",
+                    "--data-binary",
+                    &req.to_string(),
+                    &format!("{}{endpoint}", server.origin),
+                ])
+                .output()?;
+            assert!(headers.status.success());
+            assert!(String::from_utf8(headers.stdout)?.lines().any(|line| {
+                line.split_once(':').is_some_and(|(key, value)| {
+                    key.eq_ignore_ascii_case("x-semlar-model-identity")
+                        && value.trim() == reference.identity()
+                })
+            }));
+        }
+    }
+    let (status, body) = server.post(
+        "/v1/embeddings",
+        &json!({"input":sample,"model":"potion-retrival-32M"}),
+    )?;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["param"], "model");
+    assert_eq!(
+        server
+            .post("/api/embed", &json!({"texts":[sample],"model":"unknown"}))?
+            .0,
+        422
+    );
     Ok(())
 }

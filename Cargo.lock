@@ -3534,7 +3534,7 @@ dependencies = [
 
 [[package]]
 name = "semlar"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3547,6 +3547,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tree-sitter",

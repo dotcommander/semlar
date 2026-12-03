@@ -82,33 +82,64 @@ impl std::io::Write for ResponseBudget {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SourceKind {
+    Code(CodeLanguage),
+    Markdown,
+    Text { note: bool },
+}
+
+#[derive(Clone, Copy)]
+enum CodeLanguage {
+    Rust,
+    Go,
+    TypeScript,
+    Tsx,
+    JavaScript,
+    Php,
+}
+
+fn source_kind(path: &Path) -> Option<SourceKind> {
+    let language = match extension(path).to_ascii_lowercase().as_str() {
+        "rs" => CodeLanguage::Rust,
+        "go" => CodeLanguage::Go,
+        "ts" => CodeLanguage::TypeScript,
+        "tsx" => CodeLanguage::Tsx,
+        "js" | "jsx" => CodeLanguage::JavaScript,
+        "php" => CodeLanguage::Php,
+        "md" | "markdown" => return Some(SourceKind::Markdown),
+        "txt" | "rst" | "org" => return Some(SourceKind::Text { note: true }),
+        "py" | "rb" | "java" | "kt" | "swift" | "c" | "h" | "cpp" | "hpp" | "sh" | "bash"
+        | "zsh" => return Some(SourceKind::Text { note: false }),
+        _ => return None,
+    };
+    Some(SourceKind::Code(language))
+}
+
 pub(crate) fn supported(path: &Path) -> bool {
-    matches!(
-        extension(path),
-        "rs" | "go"
-            | "ts"
-            | "tsx"
-            | "js"
-            | "jsx"
-            | "php"
-            | "py"
-            | "rb"
-            | "java"
-            | "kt"
-            | "swift"
-            | "c"
-            | "h"
-            | "cpp"
-            | "hpp"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "md"
-            | "markdown"
-            | "txt"
-            | "rst"
-            | "org"
-    )
+    source_kind(path).is_some()
+}
+
+pub(crate) fn structural_capability(path: &Path) -> &'static str {
+    match source_kind(path) {
+        Some(SourceKind::Code(_)) => "code_declarations",
+        Some(SourceKind::Markdown) => "markdown_headings",
+        Some(SourceKind::Text { .. }) => "text_only",
+        None => "unsupported",
+    }
+}
+
+pub(crate) fn declaration_limitation(path: &Path) -> Option<&'static str> {
+    match source_kind(path) {
+        Some(SourceKind::Code(_)) => None,
+        Some(SourceKind::Markdown) => Some(
+            "Declaration and call-name indexing are unavailable for Markdown; indexed headings remain searchable.",
+        ),
+        Some(SourceKind::Text { .. }) => Some(
+            "Declaration and call-name indexing are unavailable for this language; indexed text remains searchable.",
+        ),
+        None => Some("This file extension is outside the supported index formats."),
+    }
 }
 
 fn extension(path: &Path) -> &str {
@@ -180,8 +211,12 @@ fn extract_inner(
     tokens: &impl Fn(&str) -> Result<usize>,
     mut response_budget: Option<ResponseBudget>,
 ) -> Result<Vec<Passage>> {
-    let note = matches!(extension(path), "md" | "markdown" | "txt" | "rst" | "org");
-    let mut spans = if matches!(extension(path), "md" | "markdown") {
+    let kind = source_kind(path);
+    let note = matches!(
+        kind,
+        Some(SourceKind::Markdown | SourceKind::Text { note: true })
+    );
+    let mut spans = if matches!(kind, Some(SourceKind::Markdown)) {
         markdown_spans(text)
     } else if let Some(language) = language(path) {
         let mut parser = Parser::new();
@@ -190,7 +225,12 @@ fn extract_inner(
             .parse(text, None)
             .ok_or_else(|| anyhow::anyhow!("source parsing cancelled"))?;
         let mut spans = Vec::new();
-        code_spans(tree.root_node(), text, &mut spans);
+        code_spans(
+            tree.root_node(),
+            text,
+            response_budget.is_none(),
+            &mut spans,
+        );
         spans
     } else {
         Vec::new()
@@ -261,99 +301,119 @@ fn extract_inner(
 }
 
 fn language(path: &Path) -> Option<Language> {
-    Some(match extension(path) {
-        "rs" => tree_sitter_rust::LANGUAGE.into(),
-        "go" => tree_sitter_go::LANGUAGE.into(),
-        "ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        "js" | "jsx" => tree_sitter_javascript::LANGUAGE.into(),
-        "php" => tree_sitter_php::LANGUAGE_PHP.into(),
-        _ => return None,
+    let Some(SourceKind::Code(language)) = source_kind(path) else {
+        return None;
+    };
+    Some(match language {
+        CodeLanguage::Rust => tree_sitter_rust::LANGUAGE.into(),
+        CodeLanguage::Go => tree_sitter_go::LANGUAGE.into(),
+        CodeLanguage::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        CodeLanguage::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        CodeLanguage::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+        CodeLanguage::Php => tree_sitter_php::LANGUAGE_PHP.into(),
     })
 }
 
-fn code_spans(node: Node<'_>, source: &str, spans: &mut Vec<Span>) {
-    let selected = matches!(
-        node.kind(),
-        "function_item"
-            | "function_declaration"
-            | "method_declaration"
-            | "method_definition"
-            | "function_definition"
-            | "generator_function_declaration"
-            | "struct_item"
-            | "enum_item"
-            | "type_item"
-            | "type_declaration"
-            | "type_alias_declaration"
-            | "interface_declaration"
-            | "trait_item"
-            | "const_item"
-            | "static_item"
-    ) || (node.kind() == "lexical_declaration" && has_function_value(node));
-    if selected {
-        let mut start = node.start_byte();
-        // Keep immediately adjacent documentation and attributes with their
-        // declaration. A blank line ends the association.
-        let mut previous = node.prev_named_sibling();
-        while let Some(prefix) = previous {
-            if !matches!(
-                prefix.kind(),
-                "attribute_item" | "line_comment" | "block_comment" | "comment"
-            ) || source[prefix.end_byte()..start]
-                .chars()
-                .filter(|&c| c == '\n')
-                .count()
-                > 1
-                || !source[prefix.end_byte()..start].trim().is_empty()
-            {
-                break;
-            }
-            start = prefix.start_byte();
-            previous = prefix.prev_named_sibling();
+// Explicit traversal keeps syntax depth independent of the worker thread stack.
+// Returning false skips a selected declaration's descendants.
+fn walk_named<'tree>(root: Node<'tree>, mut descend: impl FnMut(Node<'tree>) -> bool) {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if (node.is_named() && descend(node)) && cursor.goto_first_child() {
+            continue;
         }
-        let symbol = node
-            .child_by_field_name("name")
-            .and_then(|n| source.get(n.byte_range()))
-            .map(str::to_owned)
-            .unwrap_or_else(|| declaration_name(node, source));
-        let snippet = &source[start..node.end_byte()];
-        let test = symbol.starts_with("test_")
-            || symbol.starts_with("Test")
-            || snippet.contains("#[test]")
-            || snippet.contains("#[tokio::test]");
-        let signature_end = node.child_by_field_name("body").map_or_else(
-            || {
-                source[node.byte_range()]
-                    .find('{')
-                    .map_or(node.end_byte(), |i| node.start_byte() + i)
-            },
-            |body| body.start_byte(),
-        );
-        let signature: String = source[node.start_byte()..signature_end]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(512)
-            .collect();
-        let mut calls = Vec::new();
-        call_names(node, source, &mut calls);
-        spans.push(Span {
-            start,
-            end: node.end_byte(),
-            symbol,
-            test,
-            signature,
-            declaration_line: node.start_position().row + 1,
-            calls,
-        });
-        return;
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
     }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        code_spans(child, source, spans);
-    }
+}
+
+fn code_spans(root: Node<'_>, source: &str, indexing: bool, spans: &mut Vec<Span>) {
+    walk_named(root, |node| {
+        let selected = matches!(
+            node.kind(),
+            "function_item"
+                | "function_declaration"
+                | "method_declaration"
+                | "method_definition"
+                | "function_definition"
+                | "generator_function_declaration"
+                | "struct_item"
+                | "enum_item"
+                | "type_item"
+                | "type_declaration"
+                | "type_alias_declaration"
+                | "interface_declaration"
+                | "trait_item"
+                | "const_item"
+                | "static_item"
+        ) || (node.kind() == "lexical_declaration" && has_function_value(node));
+        if selected {
+            let mut start = node.start_byte();
+            // Keep immediately adjacent documentation and attributes with their
+            // declaration. A blank line ends the association.
+            let mut previous = node.prev_named_sibling();
+            while let Some(prefix) = previous {
+                if !matches!(
+                    prefix.kind(),
+                    "attribute_item" | "line_comment" | "block_comment" | "comment"
+                ) || source[prefix.end_byte()..start]
+                    .chars()
+                    .filter(|&c| c == '\n')
+                    .count()
+                    > 1
+                    || !source[prefix.end_byte()..start].trim().is_empty()
+                {
+                    break;
+                }
+                start = prefix.start_byte();
+                previous = prefix.prev_named_sibling();
+            }
+            let symbol = node
+                .child_by_field_name("name")
+                .and_then(|n| source.get(n.byte_range()))
+                .map(str::to_owned)
+                .unwrap_or_else(|| declaration_name(node, source));
+            let snippet = &source[start..node.end_byte()];
+            let test = symbol.starts_with("test_")
+                || symbol.starts_with("Test")
+                || snippet.contains("#[test]")
+                || snippet.contains("#[tokio::test]");
+            let signature_end = node.child_by_field_name("body").map_or_else(
+                || {
+                    source[node.byte_range()]
+                        .find('{')
+                        .map_or(node.end_byte(), |i| node.start_byte() + i)
+                },
+                |body| body.start_byte(),
+            );
+            let signature: String = source[node.start_byte()..signature_end]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(512)
+                .collect();
+            let mut calls = Vec::new();
+            if indexing {
+                call_names(node, source, &mut calls);
+            }
+            spans.push(Span {
+                start,
+                end: node.end_byte(),
+                symbol,
+                test,
+                signature,
+                declaration_line: node.start_position().row + 1,
+                calls,
+            });
+            return false;
+        }
+        true
+    });
 }
 
 /// Lowercase terms for snake_case, camelCase and acronym boundaries.
@@ -380,43 +440,46 @@ pub(crate) fn identifier_words(text: &str) -> String {
     words.join(" ")
 }
 
-fn call_names(node: Node<'_>, source: &str, calls: &mut Vec<(usize, String)>) {
-    if matches!(
-        node.kind(),
-        "call_expression"
-            | "function_call_expression"
-            | "member_call_expression"
-            | "scoped_call_expression"
-    ) {
-        let target = node
-            .child_by_field_name("function")
-            .or_else(|| node.child_by_field_name("name"));
-        if let Some(target) = target
-            && let Some(name) = terminal_name(target, source)
-        {
-            calls.push((node.start_byte(), name.to_owned()));
+fn call_names(root: Node<'_>, source: &str, calls: &mut Vec<(usize, String)>) {
+    walk_named(root, |node| {
+        if matches!(
+            node.kind(),
+            "call_expression"
+                | "function_call_expression"
+                | "member_call_expression"
+                | "scoped_call_expression"
+        ) {
+            let target = node
+                .child_by_field_name("function")
+                .or_else(|| node.child_by_field_name("name"));
+            if let Some(target) = target
+                && let Some(name) = terminal_name(target, source)
+            {
+                calls.push((node.start_byte(), name.to_owned()));
+            }
         }
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        call_names(child, source, calls);
-    }
+        true
+    });
 }
 
 fn terminal_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    if matches!(node.kind(), "identifier" | "field_identifier" | "name") {
-        return source.get(node.byte_range());
-    }
-    // Rust fields/scoped paths and Go selectors expose the called name here.
-    for field in ["field", "name", "function"] {
-        if let Some(child) = node.child_by_field_name(field) {
-            return terminal_name(child, source);
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if matches!(node.kind(), "identifier" | "field_identifier" | "name") {
+            return source.get(node.byte_range());
+        }
+        if let Some(child) = ["field", "name", "function"]
+            .iter()
+            .find_map(|field| node.child_by_field_name(field))
+        {
+            pending.push(child);
+        } else {
+            // Search the last named child first, matching the rightmost terminal name.
+            let mut cursor = node.walk();
+            pending.extend(node.named_children(&mut cursor));
         }
     }
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter_map(|child| terminal_name(child, source))
-        .last()
+    None
 }
 
 fn has_function_value(node: Node<'_>) -> bool {
@@ -614,6 +677,37 @@ mod tests {
 
     fn count(s: &str) -> Result<usize> {
         Ok(s.chars().count())
+    }
+
+    #[test]
+    fn format_capabilities_preserve_text_and_declaration_extraction() {
+        for (path, source) in [
+            ("work.py", "def python_marker(): pass\n"),
+            ("work.swift", "func swift_marker() {}\n"),
+        ] {
+            let path = Path::new(path);
+            assert!(supported(path));
+            assert_eq!(structural_capability(path), "text_only");
+            assert!(declaration_limitation(path).is_some());
+            let passages = extract(path, source, &count).unwrap();
+            assert_eq!(passages.len(), 1);
+            assert_eq!(passages[0].text, source);
+            assert!(passages[0].symbol.is_empty());
+            assert_eq!(passages[0].declaration_line, 0);
+            assert!(passages[0].calls.is_empty());
+        }
+        assert_eq!(
+            structural_capability(Path::new("guide.md")),
+            "markdown_headings"
+        );
+        assert_eq!(
+            structural_capability(Path::new("work.rs")),
+            "code_declarations"
+        );
+        assert!(declaration_limitation(Path::new("work.rs")).is_none());
+        assert!(!supported(Path::new("work.mjs")));
+        assert!(!supported(Path::new("work.cjs")));
+        assert_eq!(structural_capability(Path::new("data.bin")), "unsupported");
     }
 
     #[test]

@@ -11,7 +11,7 @@ fn review_parallel_encoding_change_and_find_its_callers() -> Result<()> {
         .split_once("+107,16 @@")
         .context("recorded patch hunk header changed")?;
     let patch = format!("{before}+{hunk_start},16 @@{after}");
-    let review: Value = serde_json::from_str(&fixture.success(
+    let output = fixture.output(
         BASE,
         &[
             "review-context",
@@ -22,7 +22,11 @@ fn review_parallel_encoding_change_and_find_its_callers() -> Result<()> {
             "--json",
         ],
         &patch,
-    )?)?;
+    )?;
+    let review: Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| String::from_utf8_lossy(&output.stderr).into_owned())?;
+    ensure!(matches!(review["status"].as_str(), Some("complete" | "partial"))
+        && output.status.success() == (review["status"] == "complete"), "unexpected coverage: {review}");
     let used = review["used_tokens"]
         .as_u64()
         .context("missing token count")?;

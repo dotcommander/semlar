@@ -65,6 +65,9 @@ pub struct Outline {
     pub handle: String,
     pub root: String,
     pub path: String,
+    /// The metadata extracted for this file format in the current indexer.
+    pub capability: &'static str,
+    pub limitation: Option<&'static str>,
     pub declarations: Vec<Declaration>,
 }
 
@@ -175,6 +178,8 @@ pub(crate) async fn outline_in(
         handle: cited.handle.clone(),
         root: cited.root.clone(),
         path: cited.path.clone(),
+        capability: crate::passages::structural_capability(std::path::Path::new(&cited.path)),
+        limitation: crate::passages::declaration_limitation(std::path::Path::new(&cited.path)),
         declarations,
     })
 }

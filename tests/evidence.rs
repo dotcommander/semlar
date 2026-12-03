@@ -191,3 +191,39 @@ fn refs_batch_boundaries_preserve_line_order_deduplication_and_group_limits() ->
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn outline_distinguishes_text_only_formats_from_empty_supported_code() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("project")?;
+    fs::write(root.join("work.py"), "def python_marker(): pass\n")?;
+    fs::write(root.join("work.swift"), "func swift_marker() {}\n")?;
+    fs::write(
+        root.join("empty.rs"),
+        "// rust_marker has no declarations\n",
+    )?;
+    fs::write(root.join("guide.md"), "# heading_marker\n")?;
+    fixture.index(BASE, &[&root])?;
+    for (query, capability, limited) in [
+        ("python_marker", "text_only", true),
+        ("swift_marker", "text_only", true),
+        ("rust_marker", "code_declarations", false),
+        ("heading_marker", "markdown_headings", true),
+    ] {
+        let hits = fixture.json(BASE, &["search", query, "--mode", "lexical", "--json"])?;
+        let hit = &array(&hits, "hits")[0];
+        assert_citation(&fixture, BASE, hit)?;
+        let outline = fixture.json(BASE, &["outline", handle(hit), "--json"])?;
+        assert_eq!(outline["capability"], capability);
+        assert!(array(&outline, "declarations").is_empty());
+        assert_eq!(outline["limitation"].is_string(), limited);
+        let output = fixture.success(BASE, &["outline", handle(hit)], "")?;
+        if limited {
+            assert!(output.contains(outline["limitation"].as_str().unwrap()));
+        } else {
+            assert!(!output.contains("unavailable"));
+        }
+    }
+    Ok(())
+}

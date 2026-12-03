@@ -1,4 +1,5 @@
 //! Application console workflows registered by Laravel.
+mod cluster;
 mod impact;
 use crate::{PassageKind, Ranking, SearchIndex, SearchOptions, services::Encoder, store};
 use anyhow::{Context, Result};
@@ -55,7 +56,7 @@ impl QueryArgs {
     }
 }
 
-fn emit_json(value: &impl serde::Serialize) -> Result<()> {
+pub(crate) fn emit_json(value: &impl serde::Serialize) -> Result<()> {
     let mut out = io::stdout().lock();
     serde_json::to_writer(&mut out, value)?;
     writeln!(out)?;
@@ -78,16 +79,78 @@ fn emit(value: &(impl serde::Serialize + std::fmt::Display), json: bool) -> Resu
 async fn index(
     roots: Vec<PathBuf>,
     #[arg(long)] json: bool,
+    /// Select Markdown and plain-text files for the named roots and future refreshes.
+    #[arg(long)]
+    notes_only: bool,
+    /// Include visible files excluded by ignore rules and built-in directory exclusions.
+    #[arg(long, conflicts_with = "respect_ignores")]
+    include_ignored: bool,
+    /// Restore ignore rules for the named roots on this and future refreshes.
+    #[arg(long)]
+    respect_ignores: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
+    crate::require!(
+        !roots.is_empty() || !(notes_only || include_ignored || respect_ignores),
+        "admission flags require at least one explicit root directory"
+    );
+    let ignore_policy = if include_ignored {
+        Some(true)
+    } else if respect_ignores {
+        Some(false)
+    } else {
+        None
+    };
     let model = encoder.load_indexed().await?;
-    let stats = store::refresh(&roots, &model).await?;
+    let stats = store::refresh_with_admission(&roots, &model, notes_only, ignore_policy).await?;
     if json {
         emit_json(&stats)?;
     } else {
         println!(
             "{} files, {} passages. Computed {} new embeddings.",
             stats.total_files, stats.total_passages, stats.new_embeddings
+        );
+    }
+    Ok(())
+}
+
+/// Read the committed identity of one root without loading its model.
+#[command("status")]
+async fn status(
+    #[arg(long)] root: PathBuf,
+    #[arg(long)] json: bool,
+    encoder: Inject<Encoder>,
+) -> laravel::Result<()> {
+    let status = crate::registered_root::status(encoder.indexed_name()?, &root).await?;
+    if json {
+        emit_json(&status)?;
+    } else {
+        println!(
+            "{}: registered={}, generation={}, notes_only={}, include_ignored={}",
+            status.root,
+            status.registered,
+            status.generation,
+            status.notes_only,
+            status.include_ignored
+        );
+    }
+    Ok(())
+}
+
+/// Forget one registered root and retire its citations for the selected model.
+#[command("forget")]
+async fn forget(
+    root: PathBuf,
+    #[arg(long)] json: bool,
+    encoder: Inject<Encoder>,
+) -> laravel::Result<()> {
+    let result = store::forget(encoder.indexed_name()?, &root).await?;
+    if json {
+        emit_json(&result)?;
+    } else {
+        println!(
+            "{}: removed {} roots, {} files and {} passages",
+            result.root, result.roots, result.files, result.passages
         );
     }
     Ok(())
@@ -185,9 +248,16 @@ async fn context(
 async fn get(
     handle: String,
     #[arg(long, default_value_t = 0)] context_lines: usize,
+    /// Verify a patch citation against this unified diff. Use - for stdin.
+    #[arg(long)]
+    patch: Option<PathBuf>,
     #[arg(long)] json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
+    if handle.starts_with("patch1-") {
+        return crate::review_client::get_patch(&handle, patch.as_deref(), context_lines, json);
+    }
+    crate::require!(patch.is_none(), "--patch requires a patch1 citation");
     let result = crate::evidence::get(encoder.indexed_name()?, &handle, context_lines).await?;
     if json {
         emit_json(&result)?;
@@ -218,6 +288,9 @@ async fn outline(
     } else {
         let mut out = io::stdout().lock();
         writeln!(out, "{}", result.path)?;
+        if let Some(limitation) = result.limitation {
+            writeln!(out, "{limitation}")?;
+        }
         for declaration in result.declarations {
             writeln!(
                 out,
@@ -243,18 +316,20 @@ async fn outline(
 #[command("refs")]
 async fn refs(
     literal: String,
+    #[arg(long)] root: Option<PathBuf>,
     #[arg(long, default_value_t = 25)] limit: usize,
     #[arg(long)] json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     emit(
-        &crate::refs::refs(encoder.indexed_name()?, &literal, limit).await?,
+        &crate::refs::refs_in_root(encoder.indexed_name()?, &literal, limit, root.as_deref())
+            .await?,
         json,
     )?;
     Ok(())
 }
 
-/// Compare a citation with counterparts in another indexed root.
+/// Find passages with similar vectors in another indexed root.
 #[command("analog")]
 async fn analog(
     handle: String,
@@ -274,6 +349,7 @@ async fn analog(
 #[command("trace")]
 async fn trace(
     diagnostic: Option<String>,
+    #[arg(long)] root: Option<PathBuf>,
     #[arg(long, default_value_t = 3)] limit: usize,
     #[arg(long)] json: bool,
     encoder: Inject<Encoder>,
@@ -283,7 +359,8 @@ async fn trace(
         None => diagnostic_tail()?,
     };
     emit(
-        &crate::trace::trace(encoder.indexed_name()?, &diagnostic, limit).await?,
+        &crate::trace::trace_in_root(encoder.indexed_name()?, &diagnostic, limit, root.as_deref())
+            .await?,
         json,
     )?;
     Ok(())
@@ -297,25 +374,7 @@ async fn review_context(
     #[arg(long)] json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
-    const MAX_PATCH: u64 = 8 * 1024 * 1024;
-    let mut patch = String::new();
-    io::stdin()
-        .lock()
-        .take(MAX_PATCH + 1)
-        .read_to_string(&mut patch)?;
-    crate::require!(patch.len() as u64 <= MAX_PATCH, "diff exceeds 8 MiB");
-    let model = encoder.load_indexed().await?;
-    let result =
-        crate::review_context::review_context(&patch, root.as_deref(), budget, &model).await?;
-    if json {
-        emit_json(&result)?;
-    } else {
-        print!("{}", result.context);
-        for hunk in result.unmatched_hunks {
-            eprintln!("{}:{}: {}", hunk.path, hunk.new_start, hunk.reason);
-        }
-    }
-    Ok(())
+    crate::review_client::context(root.as_deref(), budget, json, &encoder).await
 }
 
 /// Suggest current citations for a retired handle using index history.

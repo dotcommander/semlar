@@ -83,6 +83,9 @@ pub async fn impact(
             "impact root must match the cited source root"
         );
     }
+    if let Some(limitation) = crate::passages::declaration_limitation(Path::new(&target.path)) {
+        crate::fail!("{limitation}");
+    }
     let id = evidence::parse_handle(cited_handle)?;
     let metadata = evidence::rows(
         &mut tx,

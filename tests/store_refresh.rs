@@ -136,6 +136,7 @@ fn failed_refresh_rolls_back_passages_embeddings_files_and_history() -> Result<(
     let cache = snapshot("embeddings", "cache_key")?;
     let calls = snapshot("passage_calls", "id")?;
     let metadata = snapshot("meta", "id")?;
+    let roots = snapshot("roots", "id")?;
     // This trigger runs after refresh has retired old passages and synchronized
     // replacement vectors and the embedding cache, immediately before commit.
     fixture.sql("CREATE FUNCTION fail_completed_refresh() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NOT EXISTS (SELECT 1 FROM base_passages WHERE symbol='replacement' AND embedding IS NOT NULL) OR NOT EXISTS (SELECT 1 FROM passage_history) OR (SELECT count(*) FROM embeddings) < 2 THEN RAISE EXCEPTION 'fixture did not reach completed vector writes'; END IF; RAISE EXCEPTION 'fixture rollback after vector writes'; END $$; CREATE TRIGGER fail_completed_refresh BEFORE INSERT OR UPDATE ON meta FOR EACH ROW EXECUTE FUNCTION fail_completed_refresh()")?;
@@ -153,6 +154,7 @@ fn failed_refresh_rolls_back_passages_embeddings_files_and_history() -> Result<(
     assert_eq!(cache, snapshot("embeddings", "cache_key")?);
     assert_eq!(calls, snapshot("passage_calls", "id")?);
     assert_eq!(metadata, snapshot("meta", "id")?);
+    assert_eq!(roots, snapshot("roots", "id")?);
     assert_eq!(
         fixture.json(BASE, &["get", handle(&original), "--json"])?["text"],
         original["text"]
@@ -261,6 +263,155 @@ fn fresh_embeddings_are_cached_once_per_sync_batch() -> Result<()> {
     assert_eq!(
         fixture.sql("SELECT last_value FROM cache_insert_count")?,
         "3"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and both pinned model assets"]
+fn forget_removes_offline_root_and_unblocks_rebuild_without_changing_other_evidence() -> Result<()>
+{
+    let fixture = Fixture::new()?;
+    let removed = fixture.root("removed")?;
+    let survivor = fixture.root("survivor")?;
+    fs::write(removed.join("work.rs"), "fn removed() { helper(); }\n")?;
+    fs::write(survivor.join("work.rs"), "fn survivor() {}\n")?;
+    fixture.index(BASE, &[&removed, &survivor])?;
+    fixture.index(CODE, &[&removed])?;
+    let surviving_hit = fixture.hit(BASE, "survivor")?;
+    let removed_hit = fixture.hit(BASE, "removed")?;
+    let code_hit = fixture.hit(CODE, "removed")?;
+    let cache =
+        fixture.sql("SELECT model,cache_key,embedding FROM embeddings ORDER BY model,cache_key")?;
+    let code = fixture.sql("SELECT id,text,embedding FROM code_passages ORDER BY id")?;
+    fixture.sql(&format!(
+        "INSERT INTO passage_history (model,handle,root,path,symbol,kind,signature_hash,start_line,end_line,declaration_line,content_hash,normalized_hash)
+         SELECT 'potion-base-32M','old-' || n,'/old','/old/file.rs','old','code','',1,1,1,'','' FROM generate_series(1,{}) n",
+        app::store::HISTORY_LIMIT
+    ))?;
+    fs::remove_dir_all(&removed)?;
+    let blocked = fixture.output(BASE, &["index", "--json"], "")?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("indexed root is unavailable"));
+    let forgotten = fixture.json(BASE, &["forget", removed.to_str().unwrap(), "--json"])?;
+    assert_eq!(forgotten["roots"], 1);
+    assert_eq!(forgotten["files"], 1);
+    assert_eq!(forgotten["passages"], 1);
+    assert_eq!(forgotten["root"], removed.to_str().unwrap());
+    assert_eq!(
+        fixture.sql("SELECT count(*) FROM roots WHERE model='potion-base-32M'")?,
+        "1"
+    );
+    assert_eq!(
+        fixture.sql("SELECT count(*) FROM files WHERE model='potion-base-32M'")?,
+        "1"
+    );
+    assert_eq!(fixture.sql("SELECT count(*) FROM base_passages")?, "1");
+    assert_eq!(
+        fixture.sql("SELECT count(*) FROM passage_calls WHERE model='potion-base-32M'")?,
+        "0"
+    );
+    assert_eq!(
+        fixture.sql("SELECT count(*) FROM passage_history WHERE model='potion-base-32M'")?,
+        app::store::HISTORY_LIMIT.to_string()
+    );
+    assert_eq!(
+        fixture.sql(&format!(
+            "SELECT count(*) FROM passage_history WHERE handle='{}'",
+            handle(&removed_hit)
+        ))?,
+        "1"
+    );
+    assert_eq!(
+        cache,
+        fixture.sql("SELECT model,cache_key,embedding FROM embeddings ORDER BY model,cache_key")?
+    );
+    assert_eq!(
+        code,
+        fixture.sql("SELECT id,text,embedding FROM code_passages ORDER BY id")?
+    );
+    assert_citation(&fixture, BASE, &surviving_hit)?;
+    assert_eq!(
+        fixture.json(CODE, &["get", handle(&code_hit), "--json"])?["text"],
+        code_hit["text"]
+    );
+    assert!(
+        !fixture
+            .output(BASE, &["get", handle(&removed_hit), "--json"], "")?
+            .status
+            .success()
+    );
+
+    // A repeated forget neither needs source files nor local model assets.
+    let mut command = fixture.command(BASE, &["forget", removed.to_str().unwrap(), "--json"]);
+    let output = command
+        .env(
+            "SEMLAR_MODEL_DIR",
+            fixture.temp.path().join("missing-model"),
+        )
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let repeated: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(repeated["roots"], 0);
+    assert_eq!(repeated["files"], 0);
+    assert_eq!(repeated["passages"], 0);
+    assert_eq!(fixture.index(BASE, &[])?["unchanged_files"], 1);
+    fixture.sql("UPDATE meta SET value='fixture-old-version' WHERE model='potion-base-32M' AND key='chunk_version'")?;
+    let rebuilt = fixture.index(BASE, &[&survivor])?;
+    assert_eq!(rebuilt["roots"], 1);
+    assert_eq!(rebuilt["changed_files"], 1);
+    assert_eq!(
+        fixture.hit(BASE, "survivor")?["text"],
+        surviving_hit["text"]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned base model assets"]
+fn failed_forget_rolls_back_registration_passages_calls_and_retired_citations() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("rollback-forget")?;
+    fs::write(root.join("work.rs"), "fn work() { helper(); }\n")?;
+    fixture.index(BASE, &[&root])?;
+    let original = fixture.hit(BASE, "work")?;
+    let snapshot = |table: &str, order: &str| {
+        fixture.sql(&format!(
+            "SELECT coalesce(json_agg(t ORDER BY {order})::text,'[]') FROM {table} t"
+        ))
+    };
+    let before = [
+        snapshot("roots", "id")?,
+        snapshot("files", "id")?,
+        snapshot("base_passages", "id")?,
+        snapshot("passage_calls", "id")?,
+        snapshot("passage_history", "sequence")?,
+        snapshot("embeddings", "cache_key")?,
+    ];
+    fixture.sql("CREATE FUNCTION reject_forget() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture rollback after retirement'; END $$; CREATE TRIGGER reject_forget BEFORE DELETE ON roots FOR EACH ROW EXECUTE FUNCTION reject_forget()")?;
+    let output = fixture.output(BASE, &["forget", root.to_str().unwrap(), "--json"], "")?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("fixture rollback after retirement"));
+    assert_eq!(
+        before,
+        [
+            snapshot("roots", "id")?,
+            snapshot("files", "id")?,
+            snapshot("base_passages", "id")?,
+            snapshot("passage_calls", "id")?,
+            snapshot("passage_history", "sequence")?,
+            snapshot("embeddings", "cache_key")?,
+        ]
+    );
+    assert_citation(&fixture, BASE, &original)?;
+    fixture.sql("DROP TRIGGER reject_forget ON roots; DROP FUNCTION reject_forget()")?;
+    assert_eq!(
+        fixture.json(BASE, &["forget", root.to_str().unwrap(), "--json"])?["roots"],
+        1
     );
     Ok(())
 }

@@ -21,6 +21,7 @@ pub(crate) use require;
 
 pub mod analog;
 mod app;
+mod cluster;
 mod config;
 mod console;
 pub mod evidence;
@@ -33,9 +34,12 @@ mod passages;
 mod ranked_search;
 pub use ranked_search::RankExplanation;
 pub mod refs;
+pub mod registered_root;
 pub mod relocate;
 mod retrieval;
-pub mod review_context;
+pub mod review_client;
+// Preserve the library path used by existing patch-review callers.
+pub use review_client::workflow as review_context;
 mod search_engine;
 mod search_model;
 pub mod store;
