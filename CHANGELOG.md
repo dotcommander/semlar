@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.6.0
 
 - Interactive indexed searches select the nearest registered checkout. Use `--all-roots` for global results.
 - Start `semlar serve` to install a missing default-location model and print a two-text embedding request.
