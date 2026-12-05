@@ -42,12 +42,12 @@ Usage: semlar [COMMAND] [OPTIONS]
   semlar serve
   Copy the printed two-text request into a second terminal.
 
-{note}The README includes installation and database setup.{note:#}
+{note}The README includes copyable examples for installation and database setup.{note:#}
 
 {heading}Explore further{heading:#}
   semlar search --help           Indexed ranking, filters and batch queries
   semlar help COMMAND            Arguments and options for one command
-  semlar list                    All commands, including administration
+  semlar list                    Browse Semlar commands
   semlar --version               Semlar package version"
     )
 }
@@ -64,26 +64,32 @@ fn main() -> ExitCode {
                 })
         })
     });
-    if let (Some(arg), None) = (args.next(), args.next()) {
-        let result = match arg.to_str() {
-            Some("-h" | "--help" | "help") => {
-                let stdout = io::stdout();
-                let color = stdout.is_terminal()
-                    && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
-                    && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
-                write_guide(&mut stdout.lock(), color)
-            }
+    let first = args.next();
+    if args.next().is_some() {
+        return app::configure().run();
+    }
+    let result = match first.as_deref() {
+        None => print_guide(),
+        Some(arg) => match arg.to_str() {
+            Some("-h" | "--help" | "help") => print_guide(),
             Some("-V" | "--version") => writeln!(io::stdout().lock(), "{VERSION}"),
             _ => return app::configure().run(),
-        };
-        return match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("Could not write Semlar help: {e}");
-                ExitCode::FAILURE
-            }
-        };
+        },
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Could not write Semlar help: {e}");
+            ExitCode::FAILURE
+        }
     }
-    app::configure().run()
+}
+
+fn print_guide() -> io::Result<()> {
+    let stdout = io::stdout();
+    let color = stdout.is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+        && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
+    write_guide(&mut stdout.lock(), color)
 }

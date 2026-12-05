@@ -1,4 +1,5 @@
 //! Patch-review client commands over Semlar's cited retrieval library.
+pub mod patch_first;
 pub mod workflow;
 use crate::{console::emit_json, services::Encoder};
 use anyhow::{Context, Result};
@@ -139,6 +140,58 @@ pub(crate) async fn context(
         result.status == "complete",
         "incomplete review coverage ({})",
         result.status
+    );
+    Ok(())
+}
+
+/// Review patch evidence with optional indexed enrichment.
+pub(crate) async fn review(
+    root: Option<&Path>,
+    question: Option<&str>,
+    budget_bytes: Option<usize>,
+    budget_tokens: Option<usize>,
+    json: bool,
+    encoder: &Encoder,
+) -> laravel::Result<()> {
+    let patch = read_patch(io::stdin().lock())?;
+    let tokenizer = budget_tokens
+        .map(|_| patch_first::tokenizer(encoder.name(), encoder.directory()))
+        .transpose()?;
+    let result = patch_first::review_with_question(
+        &patch,
+        root,
+        question,
+        budget_tokens.or(budget_bytes).unwrap_or(64 * 1024),
+        encoder.name(),
+        tokenizer.as_ref(),
+    )
+    .await?;
+    if json {
+        emit_json(&result)?;
+    } else {
+        print!("{}", result.context);
+        println!(
+            "Change coverage {} ({} changes)",
+            result.change_coverage,
+            result.hunks.len()
+        );
+        println!("Index evidence {}", result.index_evidence.status);
+        if let Some(reason) = &result.index_evidence.reason {
+            println!("  {reason}");
+        }
+        for hunk in result.hunks.iter().filter(|hunk| !hunk.shown) {
+            println!(
+                "  {} hunk {} — {}",
+                hunk.path,
+                hunk.hunk,
+                hunk.reason.as_deref().unwrap_or("omitted")
+            );
+        }
+    }
+    crate::require!(
+        result.change_coverage == "complete",
+        "incomplete change coverage ({})",
+        result.change_coverage
     );
     Ok(())
 }

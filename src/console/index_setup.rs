@@ -78,7 +78,7 @@ async fn prepare(migrations: &db::Migrations, interaction: bool) -> Result<()> {
         .try_get::<bool>("enabled")?;
     crate::require!(
         enabled,
-        "pgvector is available but is not enabled in database {database}. Ask a database administrator to run `CREATE EXTENSION vector`, then rerun `semlar index .`."
+        "pgvector is available but is not enabled in database {database}. Run `semlar migrate --force` with a role allowed to create the extension, or ask a database administrator to run `CREATE EXTENSION vector`. Then rerun `semlar index .`."
     );
     Ok(())
 }

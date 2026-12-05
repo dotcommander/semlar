@@ -1,7 +1,10 @@
 //! Source passages with exact excerpts and a bounded embedding token count.
 use anyhow::{Result, ensure};
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 use tree_sitter::{Language, Node, Parser};
+
+mod structure;
+pub(crate) use structure::Structure;
 
 const CONTENT_TOKENS: usize = 254;
 const CHUNK_BYTES: usize = 4096;
@@ -9,6 +12,7 @@ const CHUNK_BYTES: usize = 4096;
 #[derive(Debug, Clone)]
 pub(crate) struct Passage {
     pub symbol: String,
+    pub parent_headings: Vec<Arc<str>>,
     pub kind: String,
     pub signature: String,
     pub declaration_line: usize,
@@ -151,18 +155,28 @@ struct Span {
     start: usize,
     end: usize,
     symbol: String,
+    parent_headings: Vec<Arc<str>>,
     test: bool,
     signature: String,
     declaration_line: usize,
     calls: Vec<(usize, String)>,
 }
 
-pub(crate) fn extract(
+#[cfg(test)]
+fn extract(
     path: &Path,
     text: &str,
     tokens: &impl Fn(&str) -> Result<usize>,
 ) -> Result<Vec<Passage>> {
     extract_with_budget(path, text, CONTENT_TOKENS, tokens)
+}
+
+pub(crate) fn extract_for_index(
+    path: &Path,
+    text: &str,
+    tokens: &impl Fn(&str) -> Result<usize>,
+) -> Result<(Vec<Passage>, Structure)> {
+    extract_inner(path, text, CONTENT_TOKENS, tokens, None)
 }
 
 #[derive(Debug)]
@@ -176,13 +190,14 @@ impl std::fmt::Display for TokenBudgetTooSmall {
 
 impl std::error::Error for TokenBudgetTooSmall {}
 
-pub(crate) fn extract_with_budget(
+#[cfg(test)]
+fn extract_with_budget(
     path: &Path,
     text: &str,
     max_tokens: usize,
     tokens: &impl Fn(&str) -> Result<usize>,
 ) -> Result<Vec<Passage>> {
-    extract_inner(path, text, max_tokens, tokens, None)
+    extract_inner(path, text, max_tokens, tokens, None).map(|(passages, _)| passages)
 }
 
 pub(crate) fn extract_for_response(
@@ -202,6 +217,7 @@ pub(crate) fn extract_for_response(
         tokens,
         Some(ResponseBudget { remaining }),
     )
+    .map(|(passages, _)| passages)
 }
 
 fn extract_inner(
@@ -210,12 +226,13 @@ fn extract_inner(
     max_tokens: usize,
     tokens: &impl Fn(&str) -> Result<usize>,
     mut response_budget: Option<ResponseBudget>,
-) -> Result<Vec<Passage>> {
+) -> Result<(Vec<Passage>, Structure)> {
     let kind = source_kind(path);
     let note = matches!(
         kind,
         Some(SourceKind::Markdown | SourceKind::Text { note: true })
     );
+    let mut structure = Structure::default();
     let mut spans = if matches!(kind, Some(SourceKind::Markdown)) {
         markdown_spans(text)
     } else if let Some(language) = language(path) {
@@ -225,16 +242,27 @@ fn extract_inner(
             .parse(text, None)
             .ok_or_else(|| anyhow::anyhow!("source parsing cancelled"))?;
         let mut spans = Vec::new();
-        code_spans(
-            tree.root_node(),
-            text,
-            response_budget.is_none(),
-            &mut spans,
-        );
+        if response_budget.is_none() {
+            structure = structure::from_tree(tree.root_node(), text);
+        }
+        code_spans(tree.root_node(), text, &structure.legacy_calls, &mut spans);
         spans
     } else {
         Vec::new()
     };
+    // A nested target can end before its parent. Merge their coverage so
+    // whitespace between declarations needs only one binary search per chunk.
+    let mut call_ranges = Vec::<std::ops::Range<usize>>::new();
+    for call in &structure.calls {
+        let range = call.start_byte..call.end_byte;
+        if let Some(last) = call_ranges.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            call_ranges.push(range);
+        }
+    }
     spans.sort_by_key(|s| (s.start, s.end));
     let test_file = path.components().any(|p| {
         let name = p.as_os_str().to_string_lossy();
@@ -268,6 +296,7 @@ fn extract_inner(
             tokens,
             &mut passages,
             &mut response_budget,
+            &call_ranges,
         )?;
         append_chunks(
             text,
@@ -281,6 +310,7 @@ fn extract_inner(
             tokens,
             &mut passages,
             &mut response_budget,
+            &call_ranges,
         )?;
         cursor = span.end;
     }
@@ -296,8 +326,9 @@ fn extract_inner(
         tokens,
         &mut passages,
         &mut response_budget,
+        &call_ranges,
     )?;
-    Ok(passages)
+    Ok((passages, structure))
 }
 
 fn language(path: &Path) -> Option<Language> {
@@ -331,7 +362,7 @@ pub(crate) fn walk_named<'tree>(root: Node<'tree>, mut descend: impl FnMut(Node<
     }
 }
 
-fn code_spans(root: Node<'_>, source: &str, indexing: bool, spans: &mut Vec<Span>) {
+fn code_spans(root: Node<'_>, source: &str, calls: &[(usize, String)], spans: &mut Vec<Span>) {
     walk_named(root, |node| {
         let selected = matches!(
             node.kind(),
@@ -397,18 +428,17 @@ fn code_spans(root: Node<'_>, source: &str, indexing: bool, spans: &mut Vec<Span
                 .chars()
                 .take(512)
                 .collect();
-            let mut calls = Vec::new();
-            if indexing {
-                call_names(node, source, &mut calls);
-            }
+            let first_call = calls.partition_point(|(offset, _)| *offset < node.start_byte());
+            let after_calls = calls.partition_point(|(offset, _)| *offset < node.end_byte());
             spans.push(Span {
                 start,
                 end: node.end_byte(),
                 symbol,
+                parent_headings: Vec::new(),
                 test,
                 signature,
                 declaration_line: node.start_position().row + 1,
-                calls,
+                calls: calls[first_call..after_calls].to_vec(),
             });
             return false;
         }
@@ -440,26 +470,20 @@ pub(crate) fn identifier_words(text: &str) -> String {
     words.join(" ")
 }
 
-fn call_names(root: Node<'_>, source: &str, calls: &mut Vec<(usize, String)>) {
-    walk_named(root, |node| {
-        if matches!(
-            node.kind(),
-            "call_expression"
-                | "function_call_expression"
-                | "member_call_expression"
-                | "scoped_call_expression"
-        ) {
-            let target = node
-                .child_by_field_name("function")
-                .or_else(|| node.child_by_field_name("name"));
-            if let Some(target) = target
-                && let Some(name) = terminal_name(target, source)
-            {
-                calls.push((node.start_byte(), name.to_owned()));
-            }
-        }
-        true
-    });
+fn legacy_call_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    if matches!(
+        node.kind(),
+        "call_expression"
+            | "function_call_expression"
+            | "member_call_expression"
+            | "scoped_call_expression"
+    ) {
+        let target = node
+            .child_by_field_name("function")
+            .or_else(|| node.child_by_field_name("name"));
+        return target.and_then(|target| terminal_name(target, source));
+    }
+    None
 }
 
 fn terminal_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
@@ -507,7 +531,8 @@ fn declaration_name(node: Node<'_>, source: &str) -> String {
 }
 
 fn markdown_spans(text: &str) -> Vec<Span> {
-    let mut sections = Vec::new();
+    let mut sections = Vec::<Span>::new();
+    let mut headings = Vec::<(usize, Arc<str>)>::new();
     let mut offset = 0;
     let mut fence: Option<(u8, usize)> = None;
     for line in text.split_inclusive('\n') {
@@ -531,30 +556,29 @@ fn markdown_spans(text: &str) -> Vec<Span> {
             && bytes.get(run).is_some_and(u8::is_ascii_whitespace)
             && line.len() - trimmed.len() <= 3
         {
-            sections.push((
-                offset,
-                trimmed[run..]
-                    .trim()
-                    .trim_end_matches('#')
-                    .trim()
-                    .to_owned(),
-            ));
+            if let Some(previous) = sections.last_mut() {
+                previous.end = offset;
+            }
+            headings.retain(|(level, _)| *level < run);
+            let title = trimmed[run..].trim().trim_end_matches('#').trim();
+            sections.push(Span {
+                start: offset,
+                end: text.len(),
+                symbol: title.to_owned(),
+                parent_headings: headings
+                    .iter()
+                    .map(|(_, title)| Arc::clone(title))
+                    .collect(),
+                test: false,
+                signature: String::new(),
+                declaration_line: 0,
+                calls: Vec::new(),
+            });
+            headings.push((run, Arc::from(title)));
         }
         offset += line.len();
     }
     sections
-        .iter()
-        .enumerate()
-        .map(|(i, (start, title))| Span {
-            start: *start,
-            end: sections.get(i + 1).map_or(text.len(), |s| s.0),
-            symbol: title.clone(),
-            test: false,
-            signature: String::new(),
-            declaration_line: 0,
-            calls: Vec::new(),
-        })
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -570,6 +594,7 @@ fn append_chunks(
     tokens: &impl Fn(&str) -> Result<usize>,
     output: &mut Vec<Passage>,
     response_budget: &mut Option<ResponseBudget>,
+    call_ranges: &[std::ops::Range<usize>],
 ) -> Result<()> {
     while start < end {
         let mut cut = if end - start <= CHUNK_BYTES {
@@ -593,7 +618,11 @@ fn append_chunks(
             cut = boundary(source, start, start + (cut - start) / 2);
         };
         let excerpt = &source[start..cut];
-        if !excerpt.trim().is_empty() {
+        if !excerpt.trim().is_empty()
+            || call_ranges
+                .get(call_ranges.partition_point(|range| range.end <= start))
+                .is_some_and(|range| range.start < cut)
+        {
             let fields = PassageFields {
                 symbol: span.map_or("", |span| span.symbol.as_str()),
                 start_byte: start,
@@ -614,6 +643,11 @@ fn append_chunks(
             }
             output.push(Passage {
                 symbol: span.map_or_else(String::new, |span| span.symbol.clone()),
+                parent_headings: if indexing {
+                    span.map_or_else(Vec::new, |span| span.parent_headings.clone())
+                } else {
+                    Vec::new()
+                },
                 signature: if indexing {
                     span.map_or_else(String::new, |span| span.signature.clone())
                 } else {
@@ -845,6 +879,27 @@ mod tests {
         assert_eq!(
             identifier_words("HTTPServer getCandidatePaths snake_case TLS2Key"),
             "http server get candidate paths snake case tls2 key"
+        );
+    }
+
+    #[test]
+    fn markdown_heading_levels_replace_siblings_and_drop_deeper_ancestors() {
+        let text = "# Manual\n### Payments\n##### Retry\n### Inventory\n#### Count\n# End\n";
+        let sections = markdown_spans(text);
+        let parents: Vec<_> = sections
+            .iter()
+            .map(|s| s.parent_headings.join("/"))
+            .collect();
+        assert_eq!(
+            parents,
+            [
+                "",
+                "Manual",
+                "Manual/Payments",
+                "Manual",
+                "Manual/Inventory",
+                ""
+            ]
         );
     }
 

@@ -1,8 +1,8 @@
 use laravel::{axum::body::Bytes, container::Inject, prelude::*};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::services::Encoder;
+use crate::{search_model::ModelKind, services::Encoder};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -80,6 +80,18 @@ fn invalid(message: impl std::fmt::Display, param: Option<&str>) -> Response {
         "message": message.to_string(), "type": "invalid_request_error", "param": param, "code": null
     }}))
     .with_status(400)
+}
+
+pub(super) async fn models(encoder: Inject<Encoder>) -> Json<Value> {
+    let mut data = Vec::new();
+    for kind in ModelKind::ALL {
+        if let Ok(model) = encoder.load_kind(kind).await {
+            data.push(json!({
+                "id": model.name(), "object": "model", "owned_by": "semlar", "created": 0
+            }));
+        }
+    }
+    Json(json!({"object": "list", "data": data}))
 }
 
 pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel::Result<Response> {

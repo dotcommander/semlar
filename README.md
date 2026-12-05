@@ -1,6 +1,10 @@
 <h1 align="center"><img src="docs/assets/semlar-logo.png" width="520" alt="Semlar"></h1>
 
-**Fast local embeddings for your apps. Cited search for code and document collections.** Run one Semlar process and any app or script on your machine can turn text into vectors over HTTP. For code search, ask a question in your own words and jump to the lines that answer it.
+**Search code and documents, open cited passages, and serve local embeddings to your apps.**
+
+[Use embeddings in an app](docs/http.md#use-embeddings-in-an-app) · [Install Semlar](#install-and-ask-your-first-question)
+
+<a id="install-semlar"></a>
 
 ## Install and ask your first question
 
@@ -23,25 +27,41 @@ semlar find 'retry|backoff'
 
 Add `--ask 'When do retries stop?'` to rank the matching excerpts against a question.
 
-## Download the Apple Silicon executable
+## Install a release archive
 
-Download the [v0.8.1 archive](https://github.com/dotcommander/semlar/releases/download/v0.8.1/semlar-0.8.1-macos-aarch64.tar.gz) and its [SHA-256 checksum](https://github.com/dotcommander/semlar/releases/download/v0.8.1/SHA256SUMS). These commands verify the download and install the executable:
+On Linux x86_64 or arm64, or for a manual Apple Silicon install, run this block. It selects the archive for your machine and verifies its entry in the release's shared checksum file. The Linux build baseline is Debian 12 (glibc 2.36).
 
 ```sh
 (
   set -e
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64)  target=macos-aarch64 ;;
+    Linux-x86_64)  target=linux-x86_64 ;;
+    Linux-aarch64) target=linux-aarch64 ;;
+    *) echo "Unsupported platform" >&2; exit 1 ;;
+  esac
   cd "$(mktemp -d)"
-  release=https://github.com/dotcommander/semlar/releases/download/v0.8.1
-  curl -fLO "$release/semlar-0.8.1-macos-aarch64.tar.gz"
+  release=https://github.com/dotcommander/semlar/releases/download/v0.9.0
+  name=semlar-0.9.0-$target
+  curl -fLO "$release/$name.tar.gz"
   curl -fLO "$release/SHA256SUMS"
-  shasum -a 256 -c SHA256SUMS
-  tar -xzf semlar-0.8.1-macos-aarch64.tar.gz
+  awk -v file="$name.tar.gz" '$2 == file {print; n++} END {exit n != 1}' SHA256SUMS > selected.sha256
+  if [ "$target" = macos-aarch64 ]; then
+    shasum -a 256 -c selected.sha256
+  else
+    sha256sum -c selected.sha256
+  fi
+  tar -xzf "$name.tar.gz"
   mkdir -p "$HOME/.local/bin"
-  install -m 755 semlar-0.8.1-macos-aarch64/semlar "$HOME/.local/bin/semlar"
+  install -m 755 "$name/semlar" "$HOME/.local/bin/semlar"
 )
 export PATH="$HOME/.local/bin:$PATH"
 semlar --version
 ```
+
+For future shells, add the `export PATH` line to `~/.zshrc` for zsh or `~/.bashrc` for Bash.
+
+<a id="get-embeddings-for-an-app"></a>
 
 ## Get embeddings for your app
 
@@ -69,21 +89,49 @@ To split a document before embedding it, send its text to `POST /api/chunk`. Eac
 
 ## Run your first search
 
-With PostgreSQL running and pgvector installed on the server, create the database once and select it for your shell:
+From the checkout you want to index, run this once with Docker running and the Semlar CLI, Python 3 and curl installed. The container listens on loopback port 55432 and stores the index in the named volume `semlar-pgdata`. This example creates a checkout-local `.env`. If you already have one, merge the two settings below into it first.
+
+```sh
+(
+  set -eu
+  docker run -d --name semlar-postgres \
+    -p 127.0.0.1:55432:5432 -v semlar-pgdata:/var/lib/postgresql/data \
+    -e POSTGRES_USER=semlar -e POSTGRES_PASSWORD=semlar -e POSTGRES_DB=semlar \
+    pgvector/pgvector:0.8.7-pg17
+  tries=0
+  until docker exec semlar-postgres pg_isready -h 127.0.0.1 -U semlar -d semlar >/dev/null; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 60 ] || { docker logs semlar-postgres; exit 1; }
+    sleep 1
+  done
+  if [ ! -e .env ]; then
+    (umask 077; set -C; cat > .env <<'SETTINGS'
+DATABASE_URL=postgresql://semlar:semlar@127.0.0.1:55432/semlar
+SEMLAR_MODEL=potion-base-32M
+SETTINGS
+    )
+  fi
+  semlar model install
+  semlar migrate --force
+  semlar index .
+  semlar ask 'When do retries stop?'
+)
+```
+
+Semlar reads `.env` from the directory where you run the command. Exported environment variables take precedence. Keep local credentials out of version control. To search again from a fresh shell, return to this checkout and run the same `semlar ask` command. Restart a stopped container with `docker start semlar-postgres`.
+
+**Already running PostgreSQL with pgvector?** Create a database once, then migrate and index from your checkout.
 
 ```sh
 createdb semlar
 export DATABASE_URL="postgresql://localhost/semlar"
-```
-
-From your checkout, run:
-
-```sh
+semlar model install
+semlar migrate --force
 semlar index .
 semlar ask 'When do retries stop?'
 ```
 
-Accept any prompts to apply pending migrations and install the model. On later runs, `index .` refreshes this checkout. Indexed questions use hybrid ranking across the nearest registered checkout, including when you pipe the output.
+On later runs, `semlar index .` refreshes this checkout. Indexed questions use hybrid ranking across the nearest registered checkout.
 
 ### Indexed ranking, filters, and batch output
 
@@ -100,26 +148,21 @@ With the database configured, register a folder of Markdown and plain-text recor
 
 ```sh
 semlar index --notes-only ./records
-semlar status --root ./records --json
 semlar search 'how do we restore a backup?' --root ./records --kind note --json
-semlar cluster --root ./records --kind note --threshold 0.80 --json
 ```
 
-Scoped search returns the committed index generation, source digest, and byte and line ranges. Clustering groups similar passages for comparison. Each member keeps its own citation. After editing records, run the index command again to publish a fresh generation. [Command guide](docs/commands.md#work-with-more-than-one-project) · [HTTP snapshot and citations](docs/http.md#read-the-committed-index)
+<a id="set-up-once"></a>
+<a id="build-and-try-it"></a>
 
-## You need
+## Build from source
 
-- **To build** — Rust 1.99 or newer, Cargo, and a C/C++ toolchain.
-- **To store the index** — a running PostgreSQL server with pgvector installed.
-- **To download the model** — Python 3 and curl. Once downloaded, the model runs locally.
+Build with Rust 1.99 or later, Cargo, and a C/C++ toolchain. On a supported build platform, `scripts/package-release` builds its native archive in `target/packages/`.
 
-<a name="build-and-try-it"></a>
-
-## Set up once
-
-To install Semlar and the optional `semlar-review` companion from source, run these commands in the Semlar checkout.
+To install Semlar and the optional `semlar-review` companion from source, run these commands from the directory where you want to clone Semlar.
 
 ```sh
+git clone --branch v0.9.0 https://github.com/dotcommander/semlar.git
+cd semlar
 cargo install --locked --path . --root "$HOME/.local" --bin semlar --bin semlar-review
 export PATH="$HOME/.local/bin:$PATH"
 ```
@@ -166,25 +209,19 @@ The check also rejects whitespace-only input. That tells you which values to loo
 
 ### Give a reviewer the surrounding code
 
-Semlar reads a unified diff from stdin and retrieves cited excerpts for its changed lines.
+Review the supplied hunks and reopen their citations without a database or model:
 
 ```sh
-semlar index "$PWD"
-git diff | semlar review-context --root "$PWD" --budget 1500
+git diff | semlar review
 ```
 
-For staged diffs, coverage and patch citations, see the [patch-review command guide](docs/commands.md#review-a-patch).
+For indexed evidence and saved patch citations, see the [patch-review guide](docs/commands.md#review-a-patch).
 
 ## Go further
 
-- [Command guide](docs/commands.md) — find call-name matches, related tests, or similar code in another repo.
-- [HTTP API](docs/http.md) — search from an app or embed up to 256 texts at once.
-- [Setup guide](docs/setup.md) — use the code model or configure a different database.
+- [Command guide](docs/commands.md) for working with note collections, tracing errors, and reviewing a diff.
+- [HTTP API](docs/http.md) for chunking documents, embedding batches, and reading an index.
+- [Setup guide](docs/setup.md) for alternate models, database configuration, and upgrades.
+- [Benchmarks](BENCHMARK.md) for latency and retrieval measurements.
 
-<a name="rebuild-an-index-from-01"></a>
-
-**Upgrading from 0.3.0?** [Migrate and refresh the existing index](docs/setup.md#upgrade-a-running-search-service).
-
-**Upgrading from 0.1?** Keep your SQLite database for old citations. [Rebuild the index in PostgreSQL](docs/setup.md#rebuild-an-index-from-01)
-
-[Benchmarks](BENCHMARK.md) · [Release notes](CHANGELOG.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY.md)
+[Release notes](CHANGELOG.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY.md)

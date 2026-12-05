@@ -128,3 +128,83 @@ async fn named_command_controls_and_pages() -> Result<()> {
     );
     Ok(())
 }
+#[test]
+#[ignore = "indexes this checkout; requires PostgreSQL and both pinned indexing models"]
+fn retrieval_guards_and_live_diagnostics_rank_in_both_models() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
+    let guard = source_line(
+        &root,
+        "src/refs.rs",
+        "!literal.trim().is_empty() && !literal.contains",
+    )?;
+    let emitter = source_line(&root, "src/store.rs", "use their common root")?;
+    for model in [BASE, common::CODE] {
+        fixture.index(model, &[&root])?;
+        for question in [
+            "Why does `semlar refs` reject a lookup pasted across two lines?",
+            "Why does semlar refs reject a lookup pasted across two lines?",
+        ] {
+            let answer = fixture.json(
+                model,
+                &[
+                    "search",
+                    question,
+                    "--root",
+                    root.to_str().unwrap(),
+                    "--limit",
+                    "3",
+                    "--json",
+                ],
+            )?;
+            let (rank, hit) = array(&answer, "hits")
+                .iter()
+                .enumerate()
+                .find(|(_, hit)| covers(hit, &root.join("src/refs.rs"), guard))
+                .with_context(|| format!("missing multiline guard for {model}: {question}"))?;
+            assert_citation(&fixture, model, hit)?;
+            let resolved = fixture.json(model, &["get", handle(hit), "--json"])?;
+            ensure!(
+                resolved["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("!literal.trim().is_empty() && !literal.contains")
+            );
+            println!(
+                "{model}: {question} => rank {}\n{}",
+                rank + 1,
+                resolved["text"]
+            );
+        }
+        let rejected = fixture.output(
+            model,
+            &["index", root.join("src").to_str().unwrap(), "--json"],
+            "",
+        )?;
+        ensure!(!rejected.status.success());
+        let diagnostic = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&rejected.stderr),
+            String::from_utf8_lossy(&rejected.stdout)
+        );
+        ensure!(diagnostic.contains("overlapping index roots"));
+        let trace: Value = serde_json::from_str(&fixture.success(
+            model,
+            &["trace", "--limit", "1", "--json"],
+            &diagnostic,
+        )?)?;
+        let first = array(&trace, "hits")
+            .first()
+            .context("missing diagnostic emitter")?;
+        ensure!(covers(first, &root.join("src/store.rs"), emitter) && first["line"] == emitter);
+        ensure!(
+            first["matched_fragment"]
+                .as_str()
+                .unwrap()
+                .contains("overlapping index roots: {a} and {b}")
+        );
+        assert_citation(&fixture, model, first)?;
+        println!("{model}: {diagnostic} => rank 1\n{}", first["text"]);
+    }
+    Ok(())
+}

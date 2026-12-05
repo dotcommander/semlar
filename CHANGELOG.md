@@ -1,5 +1,16 @@
 # Release notes
 
+## 0.9.0
+
+- **Upgrade:** Bare `semlar` now prints the quick guide and exits successfully. Change server startup commands, launchd jobs and systemd services to `semlar serve`.
+
+- Review unified diffs offline with `semlar review`. Reopen exact patch hunks with `semlar get HANDLE --patch FILE`.
+- Locate exact, indexed call occurrences with `semlar trace --call NAME`. Apply pending migrations and refresh older indexes to populate call locations.
+- Scope indexed search to a directory with `--dir`. Search and review use more precise declaration and test evidence.
+- Refresh registered roots independently when index settings have not changed. A failing root retains its previous generation.
+- Run `semlar -h` for a terminal-colored guide by task, including how to start the embedding server on another port. Use `semlar list` for the full catalog or `semlar help COMMAND` for command options. [Server setup](docs/setup.md#start-the-embedding-server-on-a-different-port)
+- Rank current ripgrep matches with `semlar search --rg-json`. Add `--function-context` to read the enclosing Rust function and see which lines matched. Lexical mode works without a model or database. [Command examples](docs/commands.md#rank-a-ripgrep-result-set) · [Accuracy checks](docs/retrieval-accuracy.md#rust-function-context)
+
 ## 0.8.1
 
 - The Apple Silicon archive uses neutral ownership and permissions. The packager checks its six members and scans the executable for local build paths before publication.
@@ -52,7 +63,7 @@ Semlar now runs on Laravel for Rust with PostgreSQL and pgvector. The CLI and HT
 - Use `semlar impact HANDLE` to list cited direct callers and tests. The HTTP API also serves search and token-budgeted context.
 - Batch up to 256 texts at `POST /api/embed`. JSON is the default. Numerical clients can request little-endian float32 with `"format":"f32le"`.
 
-**Upgrading from 0.1** requires a fresh PostgreSQL index. Keep the old SQLite database and binary to resolve existing citations. Enable pgvector, set `DATABASE_URL`, run `semlar migrate --force`, then reindex your source roots for each model. Invoke the `semlar` binary without arguments to start the server. Update clients using the old `/embed` route or the `sem` executable. [Build and migration guide](README.md#rebuild-an-index-from-01)
+**Upgrading from 0.1** requires a fresh PostgreSQL index. Keep the old SQLite database and binary to resolve existing citations. Enable pgvector, set `DATABASE_URL`, run `semlar migrate --force`, then reindex your source roots for each model. Invoke the `semlar` binary without arguments to start the server. Update clients using the old `/embed` route or the `sem` executable. [Build and migration guide](docs/setup.md#rebuild-an-index-from-01)
 
 ## 0.1.0
 

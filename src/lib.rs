@@ -20,6 +20,7 @@ macro_rules! require {
 pub(crate) use require;
 
 pub mod analog;
+pub mod call_sites;
 mod app;
 mod cluster;
 mod config;

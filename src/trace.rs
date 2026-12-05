@@ -7,7 +7,7 @@ use std::{collections::HashSet, fmt, path::Path};
 
 const MAX_INPUT: usize = 64 * 1024;
 const MAX_LOCATIONS: usize = 32;
-const MAX_HITS: usize = 20;
+pub(crate) const MAX_HITS: usize = 20;
 const MAX_CANDIDATES: usize = 256;
 const MAX_TEXT: usize = 64 * 1024;
 
@@ -308,7 +308,8 @@ async fn message_hits(
         .query(AssertSqlSafe(format!(
             "SELECT id,path,start_line,end_line,text FROM {table}
          WHERE to_tsvector('simple',text) @@ to_tsquery('simple',$1)
-         AND octet_length(text)<=$2 AND ($4::text IS NULL OR root=$4) ORDER BY id LIMIT $3"
+         AND octet_length(text)<=$2 AND ($4::text IS NULL OR root=$4)
+         ORDER BY ts_rank_cd(to_tsvector('simple',text),to_tsquery('simple',$1)) DESC,id LIMIT $3"
         )))
         .bind(&query)
         .bind(MAX_TEXT as i64)

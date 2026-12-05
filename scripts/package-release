@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Build or validate the Apple Silicon macOS release archive."""
+"""Build or validate a native macOS or Linux Semlar release archive."""
 import argparse
 import json
 import os
 import platform
 import re
 import shlex
+import struct
 import subprocess
 import sys
 import tarfile
@@ -14,6 +15,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
+TARGETS = ("macos-aarch64", "linux-x86_64", "linux-aarch64")
 NOTICES = (
     "LICENSE",
     "THIRD_PARTY.md",
@@ -56,10 +58,39 @@ def compiler_env(paths):
     return env
 
 
-def validate(archive, name, paths):
+def native_target():
+    return {
+        ("darwin", "arm64"): "macos-aarch64",
+        ("linux", "x86_64"): "linux-x86_64",
+        ("linux", "aarch64"): "linux-aarch64",
+        ("linux", "arm64"): "linux-aarch64",
+    }.get((sys.platform, platform.machine()))
+
+
+def validate_executable(data, target):
+    if target == "macos-aarch64":
+        if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe":
+            raise ValueError("expected a little-endian 64-bit Mach-O executable")
+        cpu, _, kind = struct.unpack_from("<III", data, 4)
+        if cpu != 0x0100000C or kind != 2:
+            raise ValueError("expected an arm64 Mach-O executable")
+        return
+    if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01":
+        raise ValueError("expected a little-endian 64-bit ELF executable")
+    kind, machine = struct.unpack_from("<HH", data, 16)
+    entry = struct.unpack_from("<Q", data, 24)[0]
+    expected = {"linux-x86_64": 62, "linux-aarch64": 183}[target]
+    # PIE executables use ET_DYN, while traditional executables use ET_EXEC.
+    if kind not in (2, 3) or machine != expected or entry == 0:
+        raise ValueError(f"expected a {target} ELF executable")
+
+
+def validate(archive, name, paths, target):
     modes = {f"{name}/{file}": 0o644 for file in NOTICES}
     modes[f"{name}/semlar"] = 0o755
-    forbidden = [os.fsencode(src) for src, _ in paths]
+    # Containers may already use the normalized release paths. Such paths are
+    # deliberate portable labels, so only reject paths that require remapping.
+    forbidden = [os.fsencode(src) for src, dest in paths if src != dest]
     with tarfile.open(archive, "r:gz") as tar:
         next_header = 0
         for member in tar:
@@ -80,6 +111,7 @@ def validate(archive, name, paths):
                 reject(f"expected mode {mode:04o}")
             if member.name == f"{name}/semlar":
                 data = tar.extractfile(member).read()
+                validate_executable(data, target)
                 if any(prefix in data for prefix in forbidden) or re.search(
                     rb"/Users/[^/\x00\s]+/|/\.work/release/", data
                 ):
@@ -97,24 +129,33 @@ def main():
     command = parser.add_mutually_exclusive_group()
     command.add_argument("--output-dir", type=Path, help="destination (default: target/packages)")
     command.add_argument("--validate", type=Path, metavar="ARCHIVE", help="check a finished release")
+    parser.add_argument("--target", choices=TARGETS,
+                        help="archive platform (default: native host; builds must run on that platform)")
     args = parser.parse_args()
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT,
     ))
     paths = build_paths(metadata)
     if args.validate:
-        match = re.fullmatch(r"(semlar-\d+\.\d+\.\d+-macos-aarch64)\.tar\.gz", args.validate.name)
+        match = re.fullmatch(
+            r"(semlar-\d+\.\d+\.\d+-(macos-aarch64|linux-x86_64|linux-aarch64))\.tar\.gz",
+            args.validate.name,
+        )
         if not match:
-            parser.error("expected a versioned Semlar macOS archive filename")
-        validate(args.validate, match[1], paths)
+            parser.error("expected a versioned Semlar macOS or Linux archive filename")
+        target = match[2]
+        if args.target and args.target != target:
+            parser.error("--target does not match the archive filename")
+        validate(args.validate, match[1], paths, target)
         print(f"Validated {args.validate.name}")
         return
-    if sys.platform != "darwin" or platform.machine() != "arm64":
-        parser.error("Build this package on an Apple Silicon Mac.")
+    target = args.target or native_target()
+    if target is None or target != native_target():
+        parser.error("Build on the matching Apple Silicon macOS or Linux x86_64/aarch64 host.")
 
     package = next(package for package in metadata["packages"]
                    if Path(package["manifest_path"]) == ROOT / "Cargo.toml")
-    name = f"semlar-{package['version']}-macos-aarch64"
+    name = f"semlar-{package['version']}-{target}"
     output_dir = (args.output_dir or Path(metadata["target_directory"]) / "packages").resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     archive = output_dir / f"{name}.tar.gz"
@@ -131,9 +172,6 @@ def main():
                            if entry.get("reason") == "compiler-artifact"
                            and entry["package_id"] == package["id"]
                            and entry["target"]["name"] == "semlar" and entry.get("executable")))
-    arch = subprocess.check_output(["lipo", "-archs", executable], text=True).strip()
-    if arch != "arm64":
-        parser.error(f"Expected an arm64 macOS executable, found {arch}")
 
     with tempfile.TemporaryDirectory(prefix="semlar-package-", dir=output_dir) as staging:
         staged_archive = Path(staging) / archive.name
@@ -147,7 +185,7 @@ def main():
                 with source.open("rb") as stream:
                     member.size = os.fstat(stream.fileno()).st_size
                     tar.addfile(member, stream)
-        validate(staged_archive, name, paths)
+        validate(staged_archive, name, paths, target)
         # Publish atomically and preserve any concurrently created archive.
         os.link(staged_archive, archive)
     print(archive)

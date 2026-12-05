@@ -16,20 +16,41 @@ use std::{
     path::PathBuf,
 };
 
+/// List Semlar commands.
+#[command("list")]
+async fn list() -> laravel::Result<()> {
+    let catalog = laravel::console::commands();
+    let mut commands: Vec<_> = catalog
+        .get_subcommands()
+        .filter(|cmd| !cmd.is_hide_set() && !cmd.get_name().contains(':'))
+        .collect();
+    commands.sort_by_key(|cmd| cmd.get_name());
+    let mut out = io::stdout().lock();
+    writeln!(out, "Semlar {} commands\n", env!("CARGO_PKG_VERSION"))?;
+    for cmd in commands {
+        let about = cmd.get_about().cloned().unwrap_or_default();
+        writeln!(out, "  {:15} {about}", cmd.get_name())?;
+    }
+    Ok(())
+}
+
 #[derive(clap::Args)]
 struct QueryArgs {
-    /// Maximum number of returned passages.
+    /// Maximum results to return.
     #[arg(long, default_value_t = 10)]
     limit: usize,
-    /// Laravel ranking mode.
+    /// Rank by keyword matches (lexical), embeddings (semantic), or both (hybrid).
     #[arg(long, value_enum, default_value = "hybrid")]
     mode: Ranking,
     /// Restrict results to these source kinds. Repeat to combine.
-    #[arg(long = "kind", value_enum)]
+    #[arg(long = "kind", value_name = "KIND", value_enum)]
     kinds: Vec<PassageKind>,
-    /// Restrict results to an indexed source root.
+    /// Restrict the search to this project directory.
     #[arg(long)]
     root: Option<String>,
+    /// Search a subdirectory of --root in the index.
+    #[arg(long, value_name = "DIR", requires = "root")]
+    dir: Option<String>,
     /// Enable or disable passage reranking in hybrid mode.
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     rerank: Option<bool>,
@@ -43,6 +64,7 @@ impl QueryArgs {
         SearchOptions {
             kinds: &self.kinds,
             root: self.root.as_deref(),
+            dir: self.dir.as_deref(),
             explain,
             rerank: self.rerank,
         }
@@ -67,11 +89,14 @@ fn emit(value: &(impl serde::Serialize + std::fmt::Display), json: bool) -> Resu
     }
 }
 
-/// Index source directories together, or refresh all roots registered for this model.
+/// Index project directories, or refresh previously registered roots.
 #[command("index")]
 async fn index(
+    /// Directories to index. Use . for this project, or omit to refresh all registered roots.
     roots: Vec<PathBuf>,
-    #[arg(long)] json: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
     /// Select Markdown and plain-text files for the named roots and future refreshes.
     #[arg(long)]
     notes_only: bool,
@@ -109,16 +134,29 @@ async fn index(
             "{} files, {} passages. Computed {} new embeddings.",
             stats.total_files, stats.total_passages, stats.new_embeddings
         );
+        if stats.skipped_files > 0 {
+            println!(
+                "Skipped {} {} containing invalid UTF-8 or NUL bytes.",
+                stats.skipped_files,
+                if stats.skipped_files == 1 {
+                    "file"
+                } else {
+                    "files"
+                }
+            );
+        }
         index_setup::print_searches(&stats.refreshed_paths);
     }
     Ok(())
 }
 
-/// Read the committed identity of one root without loading its model.
+/// Show whether a directory is indexed and which generation is available.
 #[command("status")]
 async fn status(
     #[arg(long)] root: PathBuf,
-    #[arg(long)] json: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     let status = crate::registered_root::status(encoder.indexed_name()?, &root).await?;
@@ -141,7 +179,9 @@ async fn status(
 #[command("forget")]
 async fn forget(
     root: PathBuf,
-    #[arg(long)] json: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     let result = store::forget(encoder.indexed_name()?, &root).await?;
@@ -178,7 +218,7 @@ async fn search(
     #[arg(long, requires = "json")]
     stdin: bool,
     /// Read matches from an rg --json file. Use - for a pipe. --root defaults to . in this mode.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["stdin", "kinds", "rerank"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["stdin", "kinds", "rerank", "dir"])]
     rg_json: Option<PathBuf>,
     /// With --rg-json, show the Rust function around a hit (up to 2,048 bytes of expansion).
     #[arg(long, requires = "rg_json")]
@@ -277,9 +317,10 @@ async fn search(
     Ok(())
 }
 
-/// Assemble cited passages within a tokenizer-measured token budget.
+/// Collect cited passages that fit a token budget.
 #[command("context")]
 async fn context(
+    /// Question or keywords to search for.
     query: String,
     #[arg(long, default_value_t = 2000)] budget: usize,
     #[command(flatten)] args: QueryArgs,
@@ -307,12 +348,17 @@ async fn context(
 /// Retrieve a cited passage and optional verified surrounding lines.
 #[command("get")]
 async fn get(
+    /// Citation handle printed by Semlar.
     handle: String,
-    #[arg(long, default_value_t = 0)] context_lines: usize,
+    /// Include this many surrounding lines on each side.
+    #[arg(long, default_value_t = 0)]
+    context_lines: usize,
     /// Verify a patch citation against this unified diff. Use - for stdin.
     #[arg(long)]
     patch: Option<PathBuf>,
-    #[arg(long)] json: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     if handle.starts_with("patch1-") {
@@ -339,8 +385,11 @@ async fn get(
 /// List declarations in a cited file and tests that directly call them.
 #[command("outline")]
 async fn outline(
+    /// Citation handle printed by Semlar.
     handle: String,
-    #[arg(long)] json: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     let result = crate::evidence::outline(encoder.indexed_name()?, &handle).await?;
@@ -376,10 +425,13 @@ async fn outline(
 /// Find exact literal references grouped by code, test and note.
 #[command("refs")]
 async fn refs(
+    /// Exact text to look for in indexed passages.
     literal: String,
     #[arg(long)] root: Option<PathBuf>,
     #[arg(long, default_value_t = 25)] limit: usize,
-    #[arg(long)] json: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     emit(
@@ -393,10 +445,13 @@ async fn refs(
 /// Find passages with similar vectors in another indexed root.
 #[command("analog")]
 async fn analog(
+    /// Citation handle printed by Semlar.
     handle: String,
     #[arg(long)] root: PathBuf,
     #[arg(long, default_value_t = 3)] limit: usize,
-    #[arg(long)] json: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     emit(
@@ -406,15 +461,28 @@ async fn analog(
     Ok(())
 }
 
-/// Locate a failure using a diagnostic argument or piped tool output.
+/// Locate a diagnostic or cite exact syntactic call targets in the index.
 #[command("trace")]
 async fn trace(
+    /// Diagnostic containing a file and line. Omit to read a build or test log from stdin.
     diagnostic: Option<String>,
+    /// Match a terminal name or exact written target instead of reading a diagnostic.
+    #[arg(long, conflicts_with = "diagnostic")]
+    call: Option<String>,
     #[arg(long)] root: Option<PathBuf>,
     #[arg(long, default_value_t = 3)] limit: usize,
-    #[arg(long)] json: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
+    if let Some(target) = call {
+        let result =
+            crate::call_sites::lookup(encoder.indexed_name()?, &target, limit, root.as_deref())
+                .await?;
+        emit(&result, json)?;
+        return Ok(());
+    }
     let diagnostic = match diagnostic {
         Some(text) => text,
         None => diagnostic_tail()?,
@@ -427,12 +495,46 @@ async fn trace(
     Ok(())
 }
 
+/// Read a Git diff from stdin and return cited hunks. An index is optional.
+#[command("review")]
+async fn review(
+    #[arg(long)] root: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "TEXT",
+        help = "Rank hunks by terms in this review question"
+    )]
+    question: Option<String>,
+    /// Maximum bytes of review context.
+    #[arg(long, conflicts_with = "budget")]
+    budget_bytes: Option<usize>,
+    /// Measure the context budget in tokens using the local tokenizer.
+    #[arg(long, conflicts_with = "budget_bytes")]
+    budget: Option<usize>,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+    encoder: Inject<Encoder>,
+) -> laravel::Result<()> {
+    crate::review_client::review(
+        root.as_deref(),
+        question.as_deref(),
+        budget_bytes,
+        budget,
+        json,
+        &encoder,
+    )
+    .await
+}
+
 /// Assemble cited review context for a unified Git diff read from stdin.
 #[command("review-context")]
 async fn review_context(
     #[arg(long)] root: Option<PathBuf>,
     #[arg(long, default_value_t = 2000)] budget: usize,
-    #[arg(long)] json: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     crate::review_client::context(root.as_deref(), budget, json, &encoder).await
@@ -441,9 +543,12 @@ async fn review_context(
 /// Suggest current citations for a retired handle using index history.
 #[command("relocate")]
 async fn relocate(
+    /// Citation handle printed by Semlar.
     handle: String,
     #[arg(long, default_value_t = 5)] limit: usize,
-    #[arg(long)] json: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     emit(

@@ -23,6 +23,8 @@ pub(crate) enum ModelKind {
 }
 
 impl ModelKind {
+    pub(crate) const ALL: [Self; 3] = [Self::Base, Self::Code, Self::Retrieval];
+
     pub fn parse(name: &str) -> Result<Self> {
         match name {
             MODEL => Ok(Self::Base),
@@ -68,7 +70,7 @@ impl SearchModel {
         let read = |asset: &str| {
             fs::read(dir.join(asset)).with_context(|| {
                 format!(
-                    "reading {} (run scripts/setup-model --model {name} or set SEMLAR_MODEL_DIR)",
+                    "reading {} (run semlar model install --model {name} or set SEMLAR_MODEL_DIR)",
                     dir.join(asset).display()
                 )
             })

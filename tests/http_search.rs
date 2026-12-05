@@ -35,6 +35,7 @@ impl Server {
         let port = listener.local_addr()?.port();
         drop(listener);
         let child = command
+            .arg("serve")
             .env("SERVER_HOST", "127.0.0.1")
             .env("SERVER_PORT", port.to_string())
             .env("APP_URL", format!("http://127.0.0.1:{port}"))
@@ -75,17 +76,26 @@ impl Server {
     }
 
     fn raw_post(&self, route: &str, body: &str) -> Result<(u16, Value)> {
-        let output = Command::new("curl")
+        self.request(route, Some(body))
+    }
+
+    fn request(&self, route: &str, body: Option<&str>) -> Result<(u16, Value)> {
+        let mut curl = Command::new("curl");
+        if let Some(body) = body {
+            curl.args([
+                "-H",
+                "Content-Type: application/json",
+                "--data-binary",
+                body,
+            ]);
+        }
+        let output = curl
             .args([
                 "-sS",
                 "--max-time",
                 "30",
                 "-H",
                 "Accept: application/json",
-                "-H",
-                "Content-Type: application/json",
-                "--data-binary",
-                body,
                 "--write-out",
                 "\n%{http_code}",
                 &format!("{}{route}", self.origin),
@@ -110,6 +120,237 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn discovery_server(data: &std::path::Path) -> Result<Server> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_semlar"));
+    command
+        .env("XDG_DATA_HOME", data)
+        .env("SEMLAR_MODEL", BASE)
+        .env("SEMLAR_MODEL_DIR", data.join("sem-rs/models").join(BASE))
+        .env("DATABASE_URL", "postgresql://127.0.0.1:1/unused");
+    Server::launch(command)
+}
+
+#[test]
+fn model_discovery_without_assets() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let server = discovery_server(data.path())?;
+    let response = server.request("/v1/models", None)?;
+    assert_eq!(response, (200, json!({"object":"list","data":[]})));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires curl and pinned base and code assets"]
+fn model_discovery_returns_usable_embedding_ids() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let models = data.path().join("sem-rs/models");
+    fs::create_dir_all(&models)?;
+    for id in [BASE, CODE] {
+        std::os::unix::fs::symlink(app::search_model_dir(id)?, models.join(id))?;
+    }
+
+    let server = discovery_server(data.path())?;
+    let (status, list) = server.request("/v1/models", None)?;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["object"], "list");
+    let entries = array(&list, "data");
+    assert_eq!(entries.len(), 2);
+    for (id, width) in [(BASE, 512), (CODE, 256)] {
+        let entry = entries.iter().find(|e| e["id"] == id).context(id)?;
+        assert_eq!(
+            entry,
+            &json!({"id":id,"object":"model","owned_by":"semlar","created":0})
+        );
+        let request = json!({"input":"retry a failed job","model":entry["id"]});
+        let (status, response) = server.post("/v1/embeddings", &request)?;
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["model"], id);
+        assert_eq!(array(&response["data"][0], "embedding").len(), width);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL, curl and pinned base model assets"]
+fn indexed_directory_scope_matches_cli_and_http() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("project")?;
+    let dir = "packages/worker";
+    let target = root.join(dir).join("queue/retry.rs");
+    let sibling = root.join("packages/worker-old");
+    for path in [
+        target.parent().unwrap(),
+        &sibling,
+        &root.join("literal%_"),
+        &root.join("literalXX"),
+    ] {
+        fs::create_dir_all(path)?;
+    }
+    let query = "retry_failed_job";
+    fs::write(
+        &target,
+        "fn resume() {\n    if retry_failed_job() {\n        panic!(\"queue retry_failed_job failed\");\n    }\n}\n",
+    )?;
+    fs::write(
+        root.join(dir).join("retry_test.rs"),
+        "#[test]\nfn retry_failed_job() {}\n",
+    )?;
+    // More exact declarations than the default hybrid candidate window.
+    for index in 0..24 {
+        fs::write(
+            sibling.join(format!("job{index}.rs")),
+            "pub fn retry_failed_job() {}\n",
+        )?;
+    }
+    for name in ["literal%_", "literalXX"] {
+        fs::write(root.join(name).join("item.rs"), "fn marker() {}\n")?;
+    }
+    fixture.index(BASE, &[&root])?;
+    let root = root.to_str().unwrap();
+    let server = Server::start(&fixture, BASE)?;
+    let unscoped = fixture.json(
+        BASE,
+        &[
+            "search", query, "--root", root, "--kind", "code", "--mode", "lexical", "--limit", "1",
+            "--json",
+        ],
+    )?;
+    assert!(
+        std::path::Path::new(unscoped["hits"][0]["path"].as_str().unwrap()).starts_with(&sibling)
+    );
+    for mode in ["lexical", "semantic", "hybrid"] {
+        for (command, field) in [("search", "hits"), ("context", "sources")] {
+            let mut args = vec![
+                command,
+                query,
+                "--dir",
+                "packages/worker/",
+                "--root",
+                root,
+                "--kind",
+                "code",
+                "--mode",
+                mode,
+                "--limit",
+                "1",
+                "--rerank",
+                "--json",
+            ];
+            if command == "search" {
+                args.push("--explain");
+            }
+            let cli = fixture.json(BASE, &args)?;
+            let (status, http) = server.post(
+                &format!("/api/{command}"),
+                &json!({
+                    "query": query, "root": root, "dir": dir, "kinds": ["code"], "mode": mode,
+                    "limit": 1, "rerank": true, "explain": command == "search"
+                }),
+            )?;
+            assert_eq!(status, 200, "{http}");
+            assert_eq!(array(&cli, field).len(), 1, "{cli}");
+            let hit = &cli[field][0];
+            assert_eq!(hit["path"], target.to_str().unwrap());
+            assert_eq!(
+                (&hit["start_line"], &hit["end_line"]),
+                (&json!(1), &json!(5))
+            );
+            assert_eq!(hit["kind"], "code");
+            assert_citation(&fixture, BASE, hit)?;
+            if command == "search" {
+                if mode == "hybrid" {
+                    assert!(
+                        hit["explanation"]["diagnostic_boost"]
+                            .as_f64()
+                            .unwrap_or_default()
+                            > 0.0
+                    );
+                }
+                assert_eq!(cli["snapshot"], unscoped["snapshot"]);
+                assert_eq!(http["snapshot"], cli["snapshot"]);
+                assert_eq!(http[field], cli[field]);
+            } else {
+                assert_eq!(http, cli);
+            }
+        }
+    }
+    // The command is witnessed here, but its exact declaration is in the sibling.
+    let (status, promoted) = server.post(
+        "/api/search",
+        &json!({
+            "query": "why does `queue retry_failed_job` fail after a failed job?", "root": root,
+            "dir": dir, "kinds": ["code"], "mode": "hybrid", "rerank": false
+        }),
+    )?;
+    assert_eq!(status, 200, "{promoted}");
+    assert_eq!(array(&promoted, "hits").len(), 1);
+    assert_eq!(promoted["hits"][0]["path"], target.to_str().unwrap());
+    for (dir, count) in [("missing", 0), ("literal%_", 1)] {
+        let (status, result) = server.post(
+            "/api/search",
+            &json!({"query":"marker", "root":root, "dir":dir, "mode":"lexical"}),
+        )?;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(array(&result, "hits").len(), count);
+        if count > 0 {
+            assert_eq!(result["hits"][0]["path"], format!("{root}/{dir}/item.rs"));
+        }
+    }
+    let full = fixture.json(
+        BASE,
+        &[
+            "search", query, "--root", root, "--dir", ".", "--kind", "code", "--mode", "lexical",
+            "--limit", "1", "--json",
+        ],
+    )?;
+    assert_eq!(full["hits"], unscoped["hits"]);
+    let unregistered = fixture.root("unregistered")?;
+    for command in ["search", "context"] {
+        for (dir, selected) in [
+            ("", Some(root)),
+            ("/absolute", Some(root)),
+            ("packages/../worker", Some(root)),
+            (dir, None),
+            (dir, unregistered.to_str()),
+        ] {
+            let mut args = vec![command, query, "--dir", dir, "--json"];
+            let mut body = json!({"query":query, "dir":dir});
+            if let Some(selected) = selected {
+                args.extend(["--root", selected]);
+                body["root"] = json!(selected);
+            }
+            assert!(
+                !fixture.output(BASE, &args, "")?.status.success(),
+                "{args:?}"
+            );
+            let (status, error) = server.post(&format!("/api/{command}"), &body)?;
+            assert_eq!(status, 422, "{body}: {error}");
+        }
+    }
+    let conflict = fixture.output(
+        BASE,
+        &[
+            "search",
+            query,
+            "--root",
+            root,
+            "--dir",
+            dir,
+            "--rg-json",
+            "-",
+        ],
+        "",
+    )?;
+    assert!(!conflict.status.success());
+    let error = String::from_utf8(conflict.stderr)?;
+    assert!(
+        error.contains("--rg-json") && error.contains("--dir"),
+        "{error}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -618,6 +859,78 @@ fn chunk_accepts_inline_code_and_plain_text_on_the_retrieval_model() -> Result<(
 }
 
 #[test]
+#[ignore = "requires curl and pinned base assets"]
+fn rank_matches_embed_without_postgres() -> Result<()> {
+    let server = Server::embeddings(BASE)?;
+    let query = "resume a queued task";
+    let texts = ["bake a loaf of bread", query, "restart a failed job", query];
+    let (status, queries) = server.post(
+        "/api/embed",
+        &json!({"kind":"query","texts":[query],"model":BASE}),
+    )?;
+    assert_eq!(status, 200, "{queries}");
+    let (status, docs) = server.post("/api/embed", &json!({"texts":texts,"model":BASE}))?;
+    assert_eq!(status, 200, "{docs}");
+    let q: Vec<f64> = serde_json::from_value(queries["embeddings"][0].clone())?;
+    let docs: Vec<Vec<f64>> = serde_json::from_value(docs["embeddings"].clone())?;
+    let mut expected: Vec<_> = docs
+        .iter()
+        .enumerate()
+        .map(|(index, doc)| {
+            let score: f64 = q.iter().zip(doc).map(|(a, b)| a * b).sum();
+            (index, score)
+        })
+        .collect();
+    expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    let (status, ranked) = server.post("/api/rank", &json!({"query":query,"texts":texts}))?;
+    assert_eq!(status, 200, "{ranked}");
+    assert_eq!(ranked["model"], BASE);
+    assert_eq!(ranked.as_object().unwrap().len(), 2);
+    let results = array(&ranked, "results");
+    assert_eq!(results.len(), texts.len());
+    for (row, (index, score)) in results.iter().zip(expected) {
+        assert_eq!(row.as_object().unwrap().len(), 2);
+        assert_eq!(row["index"], index);
+        assert!((row["score"].as_f64().context("missing score")? - score).abs() <= 1e-6);
+    }
+
+    for count in [1, 256] {
+        let (status, ranked) = server.post(
+            "/api/rank",
+            &json!({"query":query,"texts":vec![query; count]}),
+        )?;
+        assert_eq!(status, 200, "{ranked}");
+        assert_eq!(array(&ranked, "results").len(), count);
+    }
+    Ok(())
+}
+
+#[test]
+fn rank_validates_input_before_loading_model() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let server = discovery_server(data.path())?;
+    for invalid in [
+        json!({"query":"q","texts":[]}),
+        json!({"query":"q","texts":vec!["a"; 257]}),
+        json!({"query":"  ","texts":["a"]}),
+        json!({"query":"\u{1}","texts":["a"]}),
+        json!({"query":"q","texts":["a"," "]}),
+        json!({"query":"q","texts":["\u{1}"]}),
+        json!({"query":"q","texts":["a"],"model":"unknown"}),
+    ] {
+        assert_eq!(server.post("/api/rank", &invalid)?.0, 422, "{invalid}");
+    }
+    let (status, error) = server.post("/api/rank", &json!({"query":"q","texts":["a"]}))?;
+    assert_eq!(status, 503);
+    assert_eq!(
+        (status, error),
+        server.post("/api/embed", &json!({"texts":["a"]}))?
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires curl and pinned base and retrieval assets"]
 fn embeddings_route_by_model_and_recover_when_assets_arrive() -> Result<()> {
     let data = tempfile::tempdir()?;
@@ -667,6 +980,10 @@ fn embeddings_route_by_model_and_recover_when_assets_arrive() -> Result<()> {
         assert_eq!(vector, expected[0]);
         for (endpoint, req) in [
             ("/api/embed", req),
+            (
+                "/api/rank",
+                json!({"query":sample,"texts":[sample],"model":model}),
+            ),
             ("/v1/embeddings", json!({"input":sample,"model":model})),
         ] {
             let headers = Command::new("curl")

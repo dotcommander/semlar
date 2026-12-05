@@ -69,7 +69,7 @@ impl Encoder {
         if self.kind == ModelKind::Retrieval {
             laravel::abort!(
                 422,
-                "potion-retrieval-32M supports /api/embed and /api/chunk. For indexed search select potion-base-32M or potion-code-16M-v2."
+                "potion-retrieval-32M supports /api/embed, /api/rank and /api/chunk. For indexed search select potion-base-32M or potion-code-16M-v2."
             );
         }
         Ok(self.name())

@@ -25,6 +25,10 @@ pub fn configure() -> ApplicationBuilder {
             });
         })
         .with_middleware(|middleware, config| {
+            use laravel::http::middleware::{ConvertEmptyStringsToNull, TrimStrings};
+            // Directory names are literal, and an empty directory is invalid.
+            middleware.replace(TrimStrings::except(["dir"]));
+            middleware.replace(ConvertEmptyStringsToNull::except(["dir"]));
             // The default deployment is a loopback service. Retain Laravel's host
             // policy when an operator configures an external application URL.
             if config.app.url == "http://localhost" {

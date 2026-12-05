@@ -10,7 +10,9 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    ops::Range,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Debug, Serialize)]
@@ -60,7 +62,7 @@ pub struct PatchEvidence {
 }
 
 impl PatchEvidence {
-    fn new(patch: &str, digest: &blake3::Hash, ordinal: usize, hunk: &Hunk) -> Self {
+    pub(super) fn new(patch: &str, digest: &blake3::Hash, ordinal: usize, hunk: &Hunk) -> Self {
         Self {
             handle: format!("patch1-{digest}-{ordinal}"),
             hunk: ordinal,
@@ -98,16 +100,31 @@ pub struct UnmatchedHunk {
 }
 
 #[derive(Debug)]
-struct Hunk {
-    bytes: std::ops::Range<usize>,
-    path: String,
+pub(super) struct Hunk {
+    pub(super) bytes: std::ops::Range<usize>,
+    pub(super) path: String,
     deleted: bool,
     start: usize,
     count: usize,
     expected: Vec<(usize, String)>,
-    changed: Vec<usize>,
+    new_side_eof: Option<usize>,
+    changed: Vec<ChangedLine>,
 }
 
+#[derive(Debug)]
+struct ChangedLine {
+    number: usize,
+    columns: Range<usize>,
+    whole_line_addition: bool,
+}
+
+struct IndexedPassage {
+    evidence: Evidence,
+    declaration: usize,
+    bytes: Option<Range<usize>>,
+}
+
+#[derive(laravel::db::FromRow)]
 struct File {
     root: String,
     path: String,
@@ -116,9 +133,51 @@ struct File {
 
 struct FileReview {
     index: usize,
-    passages: Vec<(Evidence, usize)>,
+    passages: Vec<IndexedPassage>,
     verified: Option<VerifiedText>,
-    outline: Option<evidence::Outline>,
+    outline: Option<FileOutline>,
+}
+
+struct FileOutline {
+    declarations: Vec<(String, usize, i64)>,
+    tests: BTreeMap<String, Vec<i64>>,
+}
+
+impl FileOutline {
+    async fn load(tx: &mut AnyTransaction<'_>, model: &str, file: &File) -> laravel::Result<Self> {
+        let root = file.root.as_str();
+        let path = file.path.as_str();
+        let mut declarations = Vec::new();
+        let mut tests = BTreeMap::<_, Vec<_>>::new();
+        for row in evidence::rows(
+            tx,
+            model,
+            &include_str!("../evidence/declaration_rows.sql")
+                .replace("{columns}", "symbol,declaration_line,id"),
+            &[root.into(), path.into()],
+        )
+        .await?
+        {
+            declarations.push((row.try_get(0)?, evidence::number(&row, 1)?, row.try_get(2)?));
+        }
+        for row in evidence::rows(
+            tx,
+            model,
+            &include_str!("../evidence/test_rows.sql").replace("{columns}", "target,id"),
+            &[root.into(), path.into(), model.into()],
+        )
+        .await?
+        {
+            tests
+                .entry(row.try_get(0)?)
+                .or_default()
+                .push(row.try_get(1)?);
+        }
+        Ok(Self {
+            declarations,
+            tests,
+        })
+    }
 }
 
 struct VerifiedText {
@@ -135,16 +194,26 @@ impl VerifiedText {
         Self { text, starts }
     }
 
-    fn line(&self, number: usize) -> Option<&str> {
+    fn raw_line(&self, number: usize) -> Option<&str> {
         let start = *self.starts.get(number.checked_sub(1)?)?;
         let end = self.starts.get(number).copied().unwrap_or(self.text.len());
-        self.text[start..end].lines().next()
+        (start < end).then(|| &self.text[start..end])
     }
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Priority {
+    Changed,
+    Declaration,
+    Caller,
+    Test,
+    Mention,
+}
+
 struct Candidate {
-    evidence: Evidence,
-    reasons: BTreeSet<String>,
+    priority: Priority,
+    id: i64,
+    reasons: BTreeSet<Arc<str>>,
 }
 
 /// Resolve only one indexed root, validate new-side content, then select enclosing
@@ -156,32 +225,57 @@ pub async fn review_context(
     budget: usize,
     model: &SearchModel,
 ) -> laravel::Result<ReviewResult> {
+    let count = |text: &str| model.tokens(text);
     let hunks = parse(patch)?;
-    let model_name = model.name();
+    let mut selected = render_patch(patch, &hunks, None, budget, &count)?;
+    let indexed = enrich(
+        &hunks,
+        &mut selected,
+        root,
+        budget,
+        model.name(),
+        "token",
+        &count,
+    )
+    .await?;
+    let status = if indexed.hunks.iter().all(|h| h.status == "complete") {
+        "complete"
+    } else if indexed.hunks.iter().all(|h| h.status == "unmatched") {
+        "unmatched"
+    } else {
+        "partial"
+    };
+    Ok(ReviewResult {
+        context: selected.context,
+        sources: indexed.sources,
+        status,
+        hunks: indexed.hunks,
+        patch_sources: selected.sources,
+        unmatched_hunks: indexed.unmatched_hunks,
+        used_tokens: indexed.used_tokens,
+        budget,
+        omitted_sources: indexed.omitted_sources,
+    })
+}
+
+pub(super) struct IndexedReview {
+    pub(super) sources: Vec<ReviewSource>,
+    pub(super) hunks: Vec<HunkCoverage>,
+    unmatched_hunks: Vec<UnmatchedHunk>,
+    used_tokens: usize,
+    omitted_sources: usize,
+}
+
+pub(super) async fn enrich(
+    hunks: &[Hunk],
+    rendered_patch: &mut RenderedPatch,
+    root: Option<&Path>,
+    budget: usize,
+    model_name: &str,
+    budget_unit: &str,
+    count: &(dyn Fn(&str) -> Result<usize> + Sync),
+) -> laravel::Result<IndexedReview> {
     let table = store::passage_table(model_name)?;
-    let mut tx = evidence::snapshot().await?;
-    let files = tx
-        .query("SELECT root,path,hash FROM files WHERE model=$1 ORDER BY root,path")
-        .bind(model_name)
-        .select()
-        .await?
-        .into_iter()
-        .map(|r| {
-            Ok(File {
-                root: r.try_get("root")?,
-                path: r.try_get("path")?,
-                hash: r.try_get("hash")?,
-            })
-        })
-        .collect::<laravel::Result<Vec<_>>>()?;
-    let registered = tx
-        .query("SELECT path FROM roots WHERE model=$1 ORDER BY path")
-        .bind(model_name)
-        .select()
-        .await?
-        .into_iter()
-        .map(|r| Ok(r.try_get::<String>("path")?))
-        .collect::<laravel::Result<BTreeSet<_>>>()?;
     let requested = root
         .map(|p| {
             fs::canonicalize(p).or_else(|_| {
@@ -194,22 +288,41 @@ pub async fn review_context(
         })
         .transpose()
         .context("resolving review root")?;
-    if let Some(root) = &requested {
+    let mut tx = evidence::snapshot().await?;
+    let (registered, files) = if let Some(root) = requested {
+        let root = root.to_string_lossy().into_owned();
         crate::require!(
-            registered.contains(&root.to_string_lossy().to_string()),
+            crate::registered_root::contains(&mut tx, model_name, &root).await?,
             "review root is not registered in this index: {}",
-            root.display()
+            root
         );
-    }
+        let files = tx
+            .query(include_str!("scoped_files.sql"))
+            .bind(model_name)
+            .bind(&root)
+            .select_as::<File>()
+            .await?;
+        (vec![root], files)
+    } else {
+        let roots = tx
+            .query("SELECT path FROM roots WHERE model=$1 ORDER BY path")
+            .bind(model_name)
+            .select()
+            .await?
+            .into_iter()
+            .map(|r| r.try_get::<String>("path"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let files = tx
+            .query("SELECT root,path,hash FROM files WHERE model=$1 ORDER BY root,path")
+            .bind(model_name)
+            .select_as::<File>()
+            .await?;
+        (roots, files)
+    };
     // One filesystem probe chain per root, and indexed-path lookups rather than
     // a scan over every file for every hunk. Worktrees' .git files also qualify.
     let bases: Vec<_> = registered
-        .iter()
-        .filter(|r| {
-            requested
-                .as_ref()
-                .is_none_or(|p| Path::new(r.as_str()) == p)
-        })
+        .into_iter()
         .map(|r| {
             let root = PathBuf::from(r);
             let repo = root
@@ -267,7 +380,7 @@ pub async fn review_context(
         .copied();
     let mut unmatched = Vec::new();
     let mut candidates = Vec::<Candidate>::new();
-    let mut selected = BTreeMap::<String, usize>::new();
+    let mut selected = BTreeMap::<i64, usize>::new();
     let mut targets = BTreeSet::<(String, String, String, usize)>::new();
     let mut current_file: Option<FileReview> = None;
     let mut direct_handles = vec![BTreeSet::new(); hunks.len()];
@@ -337,122 +450,169 @@ pub async fn review_context(
             )));
             continue;
         }
-        let mut missing = false;
+        let mut gaps = BTreeSet::new();
         let mut changed_declarations = BTreeSet::new();
-        for line in &hunk.changed {
-            // The smallest enclosing indexed chunk wins when declarations nest.
-            let passage = passages
-                .iter()
-                .filter(|(e, declaration)| {
-                    *declaration > 0 && e.start_line <= *line && *line <= e.end_line
-                })
-                .min_by_key(|(e, _)| (e.end_line - e.start_line, e.start_line, &e.handle));
-            if let Some((e, declaration)) = passage {
-                direct_handles[i].insert(e.handle.clone());
-                targets.insert((
-                    e.root.clone(),
-                    e.path.clone(),
-                    e.symbol.clone(),
-                    *declaration,
-                ));
-                changed_declarations.insert((e.symbol.clone(), *declaration));
-                add(
-                    &mut candidates,
-                    &mut selected,
-                    copy_evidence(e),
-                    format!(
-                        "changed new-side line {line}; indexed enclosing declaration {}",
-                        e.symbol
-                    ),
-                );
-            } else {
-                missing = true;
-            }
-        }
-        if missing {
-            unmatched.push(reject(
-                "some added new-side lines have no indexed enclosing declaration",
-            ));
-        }
-        if let Some((first, _)) = passages.first() {
-            let outline = match &mut review.outline {
-                Some(outline) => outline,
-                slot => slot.insert(evidence::outline_in(&mut tx, model_name, first).await?),
-            };
-            for declaration in &outline.declarations {
-                if !changed_declarations
-                    .contains(&(declaration.symbol.clone(), declaration.declaration_line))
-                {
-                    continue;
-                }
-                if let Some(e) = by_handle(&mut tx, table, &declaration.handle).await? {
+        for change in &hunk.changed {
+            let line = change.number;
+            match enclosing_passage(review, hunk, change) {
+                Ok(passage) => {
+                    let e = &passage.evidence;
+                    let declaration = passage.declaration;
+                    direct_handles[i].insert(e.handle.clone());
+                    targets.insert((
+                        e.root.clone(),
+                        e.path.clone(),
+                        e.symbol.clone(),
+                        declaration,
+                    ));
+                    changed_declarations.insert((e.symbol.clone(), declaration));
                     add(
                         &mut candidates,
                         &mut selected,
-                        e,
-                        format!("declaration of changed symbol {}", declaration.symbol),
+                        evidence::parse_handle(&e.handle)?,
+                        Priority::Changed,
+                        format!(
+                            "changed new-side line {line}; indexed enclosing declaration {}",
+                            e.symbol
+                        ),
                     );
                 }
-                for test in &declaration.tests {
-                    if let Some(e) = by_handle(&mut tx, table, &test.handle).await? {
-                        add(
-                            &mut candidates,
-                            &mut selected,
-                            e,
-                            format!(
-                                "direct call-name evidence in test for {} (syntactic; not resolved call graph)",
-                                declaration.symbol
-                            ),
-                        );
-                    }
+                Err(reason) => {
+                    gaps.insert(reason);
+                }
+            }
+        }
+        if !gaps.is_empty() {
+            unmatched.push(reject(&gaps.into_iter().collect::<Vec<_>>().join(". ")));
+        }
+        if !changed_declarations.is_empty() {
+            let outline = match &mut review.outline {
+                Some(outline) => outline,
+                slot => slot.insert(FileOutline::load(&mut tx, model_name, &files[index]).await?),
+            };
+            // Preserve the outline's declaration-line order for tied priorities.
+            for (symbol, line, id) in &outline.declarations {
+                if !changed_declarations.contains(&(symbol.clone(), *line)) {
+                    continue;
+                }
+                add(
+                    &mut candidates,
+                    &mut selected,
+                    *id,
+                    Priority::Declaration,
+                    format!("declaration of changed symbol {symbol}"),
+                );
+                for test in outline.tests.get(symbol).into_iter().flatten() {
+                    add(
+                        &mut candidates,
+                        &mut selected,
+                        *test,
+                        Priority::Test,
+                        format!(
+                            "direct call-name evidence in test for {symbol} (syntactic; not resolved call graph)"
+                        ),
+                    );
                 }
             }
         }
     }
-    // Exact identifier boundaries avoid substring matches; every query is root scoped.
+    drop(current_file);
+    let mut sources = Vec::new();
     for (root, path, symbol, declaration) in &targets {
         if symbol.is_empty() {
             continue;
         }
-        let rows = tx.query(AssertSqlSafe(format!(
-            "SELECT id,root,path,symbol,kind,start_line,end_line,text,declaration_line FROM {table} WHERE root=$1 AND strpos(text,$2)>0 ORDER BY path,start_line,end_line,id"
-        )))
-            .bind(root).bind(symbol).select().await?;
-        let mentions = rows
-            .iter()
-            .map(passage_row)
-            .collect::<laravel::Result<Vec<_>>>()?;
-        for (e, line) in mentions {
-            if e.path == *path && e.symbol == *symbol && line == *declaration {
-                continue;
+        let mut matches = evidence::RowBatches::open(
+            &mut tx,
+            model_name,
+            include_str!("related.sql"),
+            &[
+                root.as_str().into(),
+                symbol.as_str().into(),
+                model_name.into(),
+                path.as_str().into(),
+                (*declaration as i64).into(),
+            ],
+        )
+        .await?;
+        let caller_reason: Arc<str> =
+            format!("direct call-name evidence for {symbol} (syntactic; not resolved call graph)")
+                .into();
+        let mention_reason: Arc<str> =
+            format!("symbol mention of {symbol} (lexical; not resolved reference)").into();
+        let mut accepted = None;
+        loop {
+            let rows = matches.next(&mut tx).await?;
+            if rows.is_empty() {
+                break;
             }
-            if identifier_mention(&e.text, symbol) {
+            for row in rows {
+                let id: i64 = row.try_get("id")?;
+                if accepted == Some(id)
+                    || !identifier_boundary(&row.try_get::<String>("before_char")?)
+                    || !identifier_boundary(&row.try_get::<String>("after_char")?)
+                {
+                    continue;
+                }
+                accepted = Some(id);
+                if row.try_get::<bool>("calls_target")? {
+                    add(
+                        &mut candidates,
+                        &mut selected,
+                        id,
+                        Priority::Caller,
+                        caller_reason.clone(),
+                    );
+                }
                 add(
                     &mut candidates,
                     &mut selected,
-                    e,
-                    format!("symbol mention of {symbol} (lexical; not resolved reference)"),
+                    id,
+                    Priority::Mention,
+                    mention_reason.clone(),
                 );
+            }
+        }
+        matches.close(&mut tx).await?;
+    }
+    let total = candidates.len();
+    candidates.sort_by_key(|c| c.priority);
+    let mut used_tokens = count(&rendered_patch.context)?;
+    for batch in candidates.chunks(evidence::ROW_BATCH_SIZE) {
+        if used_tokens >= budget {
+            break;
+        }
+        let ids: Vec<i64> = batch.iter().map(|c| c.id).collect();
+        let rows = tx.query(AssertSqlSafe(format!(
+            "SELECT p.id,p.root,p.path,p.symbol,p.kind,p.start_line,p.end_line,p.text,p.declaration_line
+             FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY k(id,position)
+             JOIN {table} p ON p.id=k.id::bigint ORDER BY k.position"
+        ))).bind(serde_json::json!(ids)).select().await?;
+        crate::require!(
+            rows.len() == batch.len(),
+            "missing review evidence within snapshot"
+        );
+        for (candidate, row) in batch.iter().zip(rows) {
+            if let Some(tokens) = render_index(
+                candidate,
+                passage_row(&row)?.0,
+                &mut rendered_patch.context,
+                &mut sources,
+                count,
+                budget,
+            )? {
+                used_tokens = tokens;
+                if used_tokens == budget {
+                    break;
+                }
             }
         }
     }
     tx.commit().await?;
-    let total = candidates.len();
-    let mut context = String::new();
-    let mut sources = Vec::new();
-    let mut patch_sources = Vec::new();
     let mut coverage = Vec::new();
-    let direct: BTreeSet<_> = direct_handles.iter().flatten().collect();
-    let (changed, related): (Vec<_>, Vec<_>) = candidates
-        .into_iter()
-        .partition(|c| direct.contains(&c.evidence.handle));
-    for candidate in changed {
-        render_index(candidate, &mut context, &mut sources, model, budget)?;
-    }
     let rendered: BTreeSet<_> = sources.iter().map(|s| &s.handle).collect();
+    let patch_handles = rendered_patch.handles_by_hunk(hunks.len());
     let mut gaps = unmatched.iter().peekable();
-    let digest = blake3::hash(patch.as_bytes());
-    let mut omitted_patches = 0;
     for (i, (hunk, handles)) in hunks.iter().zip(&direct_handles).enumerate() {
         let mut reason = gaps
             .next_if(|gap| gap.hunk == i + 1)
@@ -465,24 +625,15 @@ pub async fn review_context(
         if index_handles.len() < handles.len() {
             append_reason(
                 &mut reason,
-                "token budget omitted indexed declaration evidence",
+                &format!("{budget_unit} budget omitted indexed declaration evidence"),
             );
         }
-        let mut patch_handle = None;
-        if reason.is_some() {
-            let source = PatchEvidence::new(patch, &digest, i + 1, hunk);
-            let proposed = format!(
-                "{context}### [{}] {} (supplied patch, hunk {})\n{}\n\n",
-                source.handle, source.path, source.hunk, source.text
+        let patch_handle = patch_handles[i].map(str::to_owned);
+        if patch_handle.is_none() {
+            append_reason(
+                &mut reason,
+                &format!("{budget_unit} budget omitted the patch excerpt"),
             );
-            if model.tokens(&proposed)? <= budget {
-                context = proposed;
-                patch_handle = Some(source.handle.clone());
-                patch_sources.push(source);
-            } else {
-                omitted_patches += 1;
-                append_reason(&mut reason, "token budget omitted the patch excerpt");
-            }
         }
         let status = if reason.is_none() {
             "complete"
@@ -502,29 +653,74 @@ pub async fn review_context(
             reason,
         });
     }
-    for candidate in related {
-        render_index(candidate, &mut context, &mut sources, model, budget)?;
-    }
-    let status = if coverage.iter().all(|h| h.status == "complete") {
-        "complete"
-    } else if coverage.iter().all(|h| h.status == "unmatched") {
-        "unmatched"
-    } else {
-        "partial"
-    };
-    let used_tokens = model.tokens(&context)?;
-    let omitted_sources = total - sources.len() + omitted_patches;
-    Ok(ReviewResult {
-        context,
+    let omitted_sources = total - sources.len() + (hunks.len() - rendered_patch.sources.len());
+    Ok(IndexedReview {
         sources,
-        status,
         hunks: coverage,
-        patch_sources,
         unmatched_hunks: unmatched,
         used_tokens,
-        budget,
         omitted_sources,
     })
+}
+
+pub(super) struct RenderedPatch {
+    pub(super) context: String,
+    pub(super) sources: Vec<PatchEvidence>,
+}
+
+impl RenderedPatch {
+    pub(super) fn handles_by_hunk(&self, total: usize) -> Vec<Option<&str>> {
+        let mut handles = vec![None; total];
+        for source in &self.sources {
+            handles[source.hunk - 1] = Some(source.handle.as_str());
+        }
+        handles
+    }
+}
+
+pub(super) fn render_patch(
+    patch: &str,
+    hunks: &[Hunk],
+    question: Option<&str>,
+    budget: usize,
+    count: &(dyn Fn(&str) -> Result<usize> + Sync),
+) -> Result<RenderedPatch> {
+    let digest = blake3::hash(patch.as_bytes());
+    let mut context = String::new();
+    let mut sources = Vec::new();
+    let mut order: Vec<_> = (0..hunks.len()).collect();
+    if let Some(question) = question {
+        let words = store::identifier_words(question);
+        let terms: BTreeSet<_> = words.split_whitespace().collect();
+        ensure!(
+            !terms.is_empty(),
+            "--question requires at least one searchable term"
+        );
+        // The denominator is common to all hunks. Stable sorting preserves tied ordinals.
+        order.sort_by_cached_key(|&i| {
+            let hunk = &hunks[i];
+            let path = store::identifier_words(&hunk.path);
+            let body = store::identifier_words(&patch[hunk.bytes.clone()]);
+            let matched: BTreeSet<_> = path
+                .split_whitespace()
+                .chain(body.split_whitespace())
+                .filter(|word| terms.contains(word))
+                .collect();
+            std::cmp::Reverse(matched.len())
+        });
+    }
+    for i in order {
+        let source = PatchEvidence::new(patch, &digest, i + 1, &hunks[i]);
+        let proposed = format!(
+            "{context}### [{}] {} (supplied patch, hunk {})\n{}\n\n",
+            source.handle, source.path, source.hunk, source.text
+        );
+        if count(&proposed)? <= budget {
+            context = proposed;
+            sources.push(source);
+        }
+    }
+    Ok(RenderedPatch { context, sources })
 }
 
 fn append_reason(reason: &mut Option<String>, detail: &str) {
@@ -538,17 +734,18 @@ fn append_reason(reason: &mut Option<String>, detail: &str) {
 }
 
 fn render_index(
-    candidate: Candidate,
+    candidate: &Candidate,
+    e: Evidence,
     context: &mut String,
     sources: &mut Vec<ReviewSource>,
-    model: &SearchModel,
+    count: &(dyn Fn(&str) -> Result<usize> + Sync),
     budget: usize,
-) -> Result<()> {
-    let Candidate {
-        evidence: e,
-        reasons,
-    } = candidate;
-    let reasons: Vec<_> = reasons.into_iter().collect();
+) -> Result<Option<usize>> {
+    let reasons: Vec<_> = candidate
+        .reasons
+        .iter()
+        .map(|reason| reason.to_string())
+        .collect();
     let block = format!(
         "### [{}] {}:{}-{} [{}] {}\nReason: {}\n{}\n\n",
         e.handle,
@@ -561,8 +758,9 @@ fn render_index(
         e.text
     );
     let proposed = format!("{context}{block}");
-    if model.tokens(&proposed)? > budget {
-        return Ok(());
+    let tokens = count(&proposed)?;
+    if tokens > budget {
+        return Ok(None);
     }
     *context = proposed;
     sources.push(ReviewSource {
@@ -575,35 +773,25 @@ fn render_index(
         end_line: e.end_line,
         reasons,
     });
-    Ok(())
-}
-
-fn copy_evidence(e: &Evidence) -> Evidence {
-    Evidence {
-        handle: e.handle.clone(),
-        root: e.root.clone(),
-        path: e.path.clone(),
-        symbol: e.symbol.clone(),
-        kind: e.kind.clone(),
-        start_line: e.start_line,
-        end_line: e.end_line,
-        text: e.text.clone(),
-    }
+    Ok(Some(tokens))
 }
 
 fn add(
     candidates: &mut Vec<Candidate>,
-    selected: &mut BTreeMap<String, usize>,
-    evidence: Evidence,
-    reason: String,
+    selected: &mut BTreeMap<i64, usize>,
+    id: i64,
+    priority: Priority,
+    reason: impl Into<Arc<str>>,
 ) {
-    if let Some(&i) = selected.get(&evidence.handle) {
-        candidates[i].reasons.insert(reason);
+    if let Some(&i) = selected.get(&id) {
+        candidates[i].priority = candidates[i].priority.min(priority);
+        candidates[i].reasons.insert(reason.into());
     } else {
-        selected.insert(evidence.handle.clone(), candidates.len());
+        selected.insert(id, candidates.len());
         candidates.push(Candidate {
-            evidence,
-            reasons: BTreeSet::from([reason]),
+            priority,
+            id,
+            reasons: BTreeSet::from([reason.into()]),
         });
     }
 }
@@ -633,49 +821,36 @@ async fn file_passages(
     tx: &mut AnyTransaction<'_>,
     table: &str,
     f: &File,
-) -> laravel::Result<Vec<(Evidence, usize)>> {
+) -> laravel::Result<Vec<IndexedPassage>> {
     let rows = tx.query(AssertSqlSafe(format!(
-        "SELECT id,root,path,symbol,kind,start_line,end_line,text,declaration_line FROM {table} WHERE root=$1 AND path=$2 ORDER BY start_line,end_line,id"
+        "SELECT id,root,path,symbol,kind,start_line,end_line,text,declaration_line,start_byte,end_byte FROM {table} WHERE root=$1 AND path=$2 ORDER BY start_line,start_byte,end_line,id"
     )))
         .bind(&f.root).bind(&f.path).select().await?;
-    rows.iter().map(passage_row).collect()
+    rows.iter()
+        .map(|row| {
+            let (evidence, declaration) = passage_row(row)?;
+            let start = row.try_get::<Option<i64>>("start_byte")?;
+            let end = row.try_get::<Option<i64>>("end_byte")?;
+            let bytes = start.zip(end).and_then(|(start, end)| {
+                Some(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
+            });
+            Ok(IndexedPassage {
+                evidence,
+                declaration,
+                bytes,
+            })
+        })
+        .collect()
 }
 
-async fn by_handle(
-    tx: &mut AnyTransaction<'_>,
-    table: &str,
-    handle: &str,
-) -> laravel::Result<Option<Evidence>> {
-    let Some(id) = handle
-        .split('-')
-        .nth(1)
-        .and_then(|id| id.parse::<i64>().ok())
-    else {
-        return Ok(None);
-    };
-    let row = tx.query(AssertSqlSafe(format!(
-        "SELECT id,root,path,symbol,kind,start_line,end_line,text,declaration_line FROM {table} WHERE id=$1"
-    )))
-        .bind(id).select_one().await?;
-    if let Some(row) = row {
-        let (e, _) = passage_row(&row)?;
-        crate::require!(
-            e.handle == handle,
-            "review citation changed within snapshot"
-        );
-        Ok(Some(e))
-    } else {
-        Ok(None)
-    }
-}
-
-fn reconstructed_file(file: &File, passages: &[(Evidence, usize)]) -> Option<String> {
+fn reconstructed_file(file: &File, passages: &[IndexedPassage]) -> Option<String> {
     // Extraction keeps source order but may omit whitespace-only spans. Try
     // only the line breaks implied by the stored line numbers; the whole-file
     // hash, never the reconstruction heuristic, establishes byte identity.
     let mut text = String::new();
     let mut next_line = 1;
-    for (e, _) in passages {
+    for passage in passages {
+        let e = &passage.evidence;
         if e.start_line < next_line {
             return None;
         }
@@ -693,7 +868,7 @@ fn reconstructed_file(file: &File, passages: &[(Evidence, usize)]) -> Option<Str
     (blake3::hash(text.as_bytes()).to_hex().as_str() == file.hash).then_some(text)
 }
 
-fn verified_text(file: &File, passages: &[(Evidence, usize)]) -> Option<VerifiedText> {
+fn verified_text(file: &File, passages: &[IndexedPassage]) -> Option<VerifiedText> {
     // Reading is optional: committed passages remain usable if a working file
     // was removed or changed. A matching whole-file hash permits validating lines
     // outside indexed chunks (e.g. blank lines between declarations).
@@ -705,17 +880,89 @@ fn verified_text(file: &File, passages: &[(Evidence, usize)]) -> Option<Verified
         .map(VerifiedText::new)
 }
 
+/// Locate the edit within the excerpt that will actually be rendered. A line
+/// number alone cannot distinguish neighboring declarations or trailing text.
+fn enclosing_passage<'a>(
+    review: &'a FileReview,
+    hunk: &Hunk,
+    change: &ChangedLine,
+) -> Result<&'a IndexedPassage, &'static str> {
+    const MISSING: &str =
+        "some added new-side lines have no verified indexed enclosing declaration";
+    const AMBIGUOUS: &str = "ambiguous enclosing declaration: indexed byte ranges cannot distinguish the edit on a shared line";
+    let line = change.number;
+    let candidates = review.passages.iter().filter(|passage| {
+        let e = &passage.evidence;
+        passage.declaration > 0 && e.start_line <= line && line <= e.end_line
+    });
+    let shared = candidates.clone().nth(1).is_some();
+    let mut found = None;
+    for passage in candidates {
+        let e = &passage.evidence;
+        let contains = if let (Some(source), Some(bytes)) = (&review.verified, &passage.bytes) {
+            if source.text.get(bytes.clone()) != Some(e.text.as_str()) {
+                return Err(if shared { AMBIGUOUS } else { MISSING });
+            }
+            let start = source.starts[line - 1];
+            let mut edit = start + change.columns.start..start + change.columns.end;
+            if change.whole_line_addition
+                && !shared
+                && edit.start < bytes.start
+                && bytes.start < edit.end
+                && source.text[edit.start..bytes.start]
+                    .bytes()
+                    .all(|c| matches!(c, b' ' | b'\t'))
+            {
+                edit.start = bytes.start;
+            }
+            if edit.is_empty() {
+                bytes.start < edit.start && edit.end < bytes.end
+            } else {
+                bytes.start <= edit.start && edit.end <= bytes.end
+            }
+        } else {
+            if shared {
+                return Err(AMBIGUOUS);
+            }
+            // Older rows have nullable offsets. A unique passage containing the
+            // entire verified line still proves which declaration owns the edit.
+            let expected = &hunk.expected[line - hunk.start].1;
+            let excerpt = e.text.lines().nth(line - e.start_line);
+            excerpt == Some(expected.as_str())
+                || (change.whole_line_addition
+                    && excerpt.is_some_and(|part| {
+                        !part.is_empty()
+                            && expected.strip_suffix(part).is_some_and(|prefix| {
+                                prefix.bytes().all(|c| matches!(c, b' ' | b'\t'))
+                            })
+                    }))
+        };
+        if contains && found.replace(passage).is_some() {
+            return Err(AMBIGUOUS);
+        }
+    }
+    found.ok_or(if shared { AMBIGUOUS } else { MISSING })
+}
+
 fn matches_new_side(
     verified: Option<&VerifiedText>,
     hunk: &Hunk,
-    passages: &[(Evidence, usize)],
+    passages: &[IndexedPassage],
 ) -> bool {
     hunk.expected.iter().all(|(line, expected)| {
         if let Some(source) = verified {
-            return source.line(*line) == Some(expected.as_str());
+            return source.raw_line(*line).is_some_and(|raw| {
+                raw.lines().next() == Some(expected.as_str())
+                    && raw.ends_with('\n') != (hunk.new_side_eof == Some(*line))
+            });
         }
-        passages.iter().any(|(e, _)| {
-            // Persisted passages have no byte offsets, and extraction can omit
+        if hunk.new_side_eof == Some(*line) {
+            // A stored excerpt may end before the physical file does.
+            return false;
+        }
+        passages.iter().any(|passage| {
+            let e = &passage.evidence;
+            // Without a verified file, extraction can omit
             // whitespace-only spans. Even matching line counts cannot prove
             // that a passage's first/last text is a complete physical line.
             // Require both boundaries inside the excerpt instead.
@@ -732,17 +979,10 @@ fn matches_new_side(
     })
 }
 
-fn identifier_mention(text: &str, symbol: &str) -> bool {
-    fn ident(c: char) -> bool {
-        c.is_alphanumeric() || c == '_' || c == '$'
-    }
-    text.match_indices(symbol).any(|(i, _)| {
-        text[..i].chars().next_back().is_none_or(|c| !ident(c))
-            && text[i + symbol.len()..]
-                .chars()
-                .next()
-                .is_none_or(|c| !ident(c))
-    })
+fn identifier_boundary(neighbor: &str) -> bool {
+    !neighbor
+        .chars()
+        .any(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
 fn range(token: &str, prefix: char) -> Result<(usize, usize)> {
@@ -827,7 +1067,41 @@ fn display_path<'a>(old: &str, new: &'a str, repeated_header: bool) -> &'a str {
     if recognized { relative } else { new }
 }
 
-fn parse(patch: &str) -> Result<Vec<Hunk>> {
+/// Only a single removed/added pair gives an unambiguous line pairing. In
+/// larger replacement runs, require evidence for the whole new line instead.
+fn finish_edit_run(hunk: &mut Hunk, first_change: usize, removed: &[&str]) {
+    let changes = &mut hunk.changed[first_change..];
+    if removed.is_empty() {
+        for change in changes {
+            change.whole_line_addition = true;
+        }
+        return;
+    }
+    let ([old], [change]) = (removed, changes) else {
+        return;
+    };
+    let new = &hunk.expected[change.number - hunk.start].1;
+    if *old == new {
+        return;
+    }
+    let prefix = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = old
+        .bytes()
+        .rev()
+        .zip(new.bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    // Repeated bytes may allow several equally short edit locations. Include
+    // them all so a repeated fragment cannot move the edit across a boundary.
+    let shorter = old.len().min(new.len());
+    change.columns = prefix.min(shorter - suffix)..new.len() - suffix.min(shorter - prefix);
+}
+
+pub(super) fn parse(patch: &str) -> Result<Vec<Hunk>> {
     let lines: Vec<_> = patch.split_terminator('\n').collect();
     let line_offsets: Vec<_> = std::iter::once(0)
         .chain(patch.match_indices('\n').map(|(i, _)| i + 1))
@@ -893,16 +1167,15 @@ fn parse(patch: &str) -> Result<Vec<Hunk>> {
                 start,
                 count,
                 expected: Vec::new(),
+                new_side_eof: None,
                 changed: Vec::new(),
             };
             let (mut old, mut new) = (0usize, 0usize);
+            let mut removed = Vec::new();
+            let mut first_change = 0;
             i += 1;
             while old < old_count || new < count {
                 let content = lines.get(i).context("truncated unified hunk")?;
-                if content.starts_with("\\ No newline at end of file") {
-                    i += 1;
-                    continue;
-                }
                 let (&prefix, _) = content
                     .as_bytes()
                     .split_first()
@@ -918,13 +1191,22 @@ fn parse(patch: &str) -> Result<Vec<Hunk>> {
                                 .to_owned(),
                         ));
                         if prefix == b'+' {
-                            hunk.changed.push(number);
+                            let added = &hunk.expected.last().unwrap().1;
+                            hunk.changed.push(ChangedLine {
+                                number,
+                                columns: 0..added.len(),
+                                whole_line_addition: false,
+                            });
                         } else {
+                            finish_edit_run(&mut hunk, first_change, &removed);
+                            first_change = hunk.changed.len();
+                            removed.clear();
                             old += 1;
                         }
                         new += 1;
                     }
                     b'-' => {
+                        removed.push(content[1..].strip_suffix('\r').unwrap_or(&content[1..]));
                         old += 1;
                     }
                     _ => bail!("invalid unified hunk line"),
@@ -934,13 +1216,20 @@ fn parse(patch: &str) -> Result<Vec<Hunk>> {
                     "unified hunk count mismatch"
                 );
                 i += 1;
+                if lines.get(i).is_some_and(|line| {
+                    line.trim_end_matches('\r') == "\\ No newline at end of file"
+                }) {
+                    if prefix != b'+' {
+                        ensure!(old == old_count, "old-side EOF before end of hunk");
+                    }
+                    if prefix != b'-' {
+                        ensure!(new == count, "new-side EOF before end of hunk");
+                        hunk.new_side_eof = Some(hunk.expected.last().unwrap().0);
+                    }
+                    i += 1;
+                }
             }
-            if lines
-                .get(i)
-                .is_some_and(|line| line.trim_end_matches('\r') == "\\ No newline at end of file")
-            {
-                i += 1;
-            }
+            finish_edit_run(&mut hunk, first_change, &removed);
             hunk.bytes.end = line_offsets.get(i).copied().unwrap_or(patch.len());
             hunks.push(hunk);
             continue;
@@ -960,9 +1249,9 @@ fn parse(patch: &str) -> Result<Vec<Hunk>> {
 mod tests {
     use super::*;
 
-    fn stored_passage(start: usize, end: usize, text: &str) -> (Evidence, usize) {
-        (
-            Evidence {
+    fn stored_passage(start: usize, end: usize, text: &str) -> IndexedPassage {
+        IndexedPassage {
+            evidence: Evidence {
                 handle: String::new(),
                 root: String::new(),
                 path: String::new(),
@@ -972,11 +1261,12 @@ mod tests {
                 end_line: end,
                 text: text.into(),
             },
-            start,
-        )
+            declaration: start,
+            bytes: None,
+        }
     }
 
-    fn valid_new_side(file: &File, hunk: &Hunk, passages: &[(Evidence, usize)]) -> bool {
+    fn valid_new_side(file: &File, hunk: &Hunk, passages: &[IndexedPassage]) -> bool {
         matches_new_side(verified_text(file, passages).as_ref(), hunk, passages)
     }
 
@@ -999,7 +1289,12 @@ mod tests {
             start: line,
             count: 1,
             expected: vec![(line, text.into())],
-            changed: vec![line],
+            new_side_eof: None,
+            changed: vec![ChangedLine {
+                number: line,
+                columns: 0..text.len(),
+                whole_line_addition: false,
+            }],
         }
     }
 
@@ -1116,9 +1411,37 @@ mod tests {
             hash: blake3::hash(indexed.as_bytes()).to_hex().to_string(),
         };
         for (line, text) in [(1, "first"), (2, "last")] {
-            assert!(valid_new_side(&file, &single_line_hunk(line, text), &[]));
+            let mut hunk = single_line_hunk(line, text);
+            if line == 2 {
+                hunk.new_side_eof = Some(2);
+            }
+            assert!(valid_new_side(&file, &hunk, &[]));
         }
         assert!(!valid_new_side(&file, &single_line_hunk(1, "fir"), &[]));
+    }
+
+    #[test]
+    fn eof_marker_on_context_requires_a_verified_file_end() {
+        let patch =
+            "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n end\n\\ No newline at end of file\n";
+        let hunks = parse(patch).unwrap();
+        let hunk = &hunks[0];
+        assert_eq!(hunk.new_side_eof, Some(2));
+        for (text, expected) in [
+            ("new\nend", true),
+            ("new\nend\n", false),
+            ("new\nend\nmore", false),
+        ] {
+            assert_eq!(
+                matches_new_side(Some(&VerifiedText::new(text.into())), hunk, &[]),
+                expected
+            );
+        }
+        assert!(!matches_new_side(
+            None,
+            hunk,
+            &[stored_passage(1, 2, "new\nend")]
+        ));
     }
 
     #[test]
@@ -1147,7 +1470,5 @@ mod tests {
     fn rejects_malformed_and_combined_hunks() {
         assert!(parse("--- a/x\n+++ b/x\n@@ -1 +1 @@\n+new\n").is_err());
         assert!(parse("@@@ -1 -1 +1 @@@\n").is_err());
-        assert!(!identifier_mention("some_work work_more", "work"));
-        assert!(identifier_mention("work();", "work"));
     }
 }

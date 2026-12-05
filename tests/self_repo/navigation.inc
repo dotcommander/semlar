@@ -96,6 +96,16 @@ fn navigate_semlar_from_lookup_to_failure_and_caller() -> Result<()> {
                 array(&trace, "hits").len()
             )
         })?;
+    ensure!(
+        rank == 0,
+        "the diagnostic emitter must be the first trace hit"
+    );
+    ensure!(
+        cause["matched_fragment"]
+            .as_str()
+            .is_some_and(|fragment| fragment.contains("overlapping index roots: {a} and {b}")),
+        "trace must identify the source message template"
+    );
     assert_citation(&fixture, BASE, cause)?;
     let impact = fixture.json(BASE, &["impact", handle(cause), "--json"])?;
     let site = array(&impact, "files")

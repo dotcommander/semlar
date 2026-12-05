@@ -41,9 +41,37 @@ impl PassageKind {
 pub struct SearchOptions<'a> {
     pub kinds: &'a [PassageKind],
     pub root: Option<&'a str>,
+    pub dir: Option<&'a str>,
     pub explain: bool,
     /// Override the selected model's default hybrid passage reranking.
     pub rerank: Option<bool>,
+}
+
+impl SearchOptions<'_> {
+    /// Normalize relative components without touching the indexed worktree.
+    pub(crate) fn relative_directory(&self) -> Result<Option<std::path::PathBuf>> {
+        use std::path::{Component, PathBuf};
+
+        let Some(dir) = self.dir else { return Ok(None) };
+        if self.root.is_none() {
+            laravel::abort!(422, "dir requires an explicit registered root");
+        }
+        if dir.is_empty() || dir.contains('\0') {
+            laravel::abort!(422, "dir must be a nonempty relative directory");
+        }
+        let mut relative = PathBuf::new();
+        for component in Path::new(dir).components() {
+            match component {
+                Component::Normal(name) => relative.push(name),
+                Component::CurDir => (),
+                _ => laravel::abort!(
+                    422,
+                    "dir must be relative and cannot contain '..' components"
+                ),
+            }
+        }
+        Ok(Some(relative))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -264,6 +292,7 @@ impl SearchIndex {
             (1..=1000).contains(&limit),
             "limit must be between 1 and 1000"
         );
+        let directory = options.relative_directory()?;
         let kinds: Vec<String> = options
             .kinds
             .iter()
@@ -287,6 +316,11 @@ impl SearchIndex {
                 None
             };
             let root = snapshot.as_ref().map(|snapshot| snapshot.root.as_str());
+            let prefix = root.zip(directory.as_ref()).and_then(|(root, relative)| {
+                // The final separator excludes similarly named siblings.
+                (!relative.as_os_str().is_empty())
+                    .then(|| format!("{}/", Path::new(root).join(relative).display()))
+            });
             if mode != Ranking::Lexical {
                 let encoder = laravel::resolve::<crate::services::Encoder>().await?;
                 let model = encoder.load_indexed().await?;
@@ -298,7 +332,7 @@ impl SearchIndex {
             }
             let rerank = options.rerank.unwrap_or(false);
             let (keys, explanations) =
-                crate::ranked_search::capture(options.explain, rerank, async {
+                crate::ranked_search::capture(options.explain, rerank, prefix, async {
                     let keys = if self.model_name == MODEL {
                         ranked_keys!(BasePassage, query, limit, mode, &kinds, root)
                     } else {

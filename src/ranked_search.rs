@@ -96,6 +96,7 @@ impl std::fmt::Display for RankExplanation {
 }
 
 struct Capture {
+    directory_prefix: Option<String>,
     explain: bool,
     rerank: bool,
     records: RefCell<HashMap<i64, RankExplanation>>,
@@ -109,11 +110,13 @@ tokio::task_local! {
 pub async fn capture<T>(
     explain: bool,
     rerank: bool,
+    directory_prefix: Option<String>,
     future: impl Future<Output = T>,
 ) -> (T, HashMap<i64, RankExplanation>) {
     CAPTURE
         .scope(
             Capture {
+                directory_prefix,
                 explain,
                 rerank,
                 records: RefCell::new(HashMap::new()),
@@ -203,6 +206,7 @@ struct HybridPassage {
     lexical_rank: Option<i64>,
     semantic_rank: Option<i64>,
     relation: f64,
+    heading_match: bool,
     source_candidate: bool,
 }
 
@@ -235,9 +239,14 @@ impl<'a> SourceQuery<'a> {
             Intent::Tests
         } else if callers {
             Intent::Callers
-        } else if ["documentation", "readme", "note", "plan", "roadmap"]
+        } else if [
+            "documentation", "readme", "note", "plan", "roadmap", "usage", "example", "tutorial",
+        ]
             .iter()
             .any(|term| terms.contains(*term))
+            || ["how do i use ", "how to use ", "how can i use "]
+                .iter()
+                .any(|phrase| lowercase.contains(phrase))
         {
             Intent::Notes
         } else {
@@ -290,6 +299,7 @@ impl<'a> SourceQuery<'a> {
                     + 0.09 * self.coverage(&path.to_string_lossy())
                     + 0.15 * self.coverage(&passage.text)
                     + if declares { 0.025 } else { 0.0 }
+                    + if passage.heading_match { 0.24 } else { 0.0 }
                     + kind
                     + passage.relation
                     + if exact { 2.0 } else { 0.0 })
@@ -325,6 +335,7 @@ fn merge_source_passage(candidates: &mut HashMap<i64, HybridPassage>, mut source
     if let Some(existing) = candidates.get(&source.id) {
         source.lexical_rank = existing.lexical_rank;
         source.semantic_rank = existing.semantic_rank;
+        source.heading_match = existing.heading_match;
     }
     candidates.insert(source.id, source);
 }
@@ -344,6 +355,34 @@ fn query(sql: String) -> Result<AnyQuery<'static>> {
     Ok(db::default_connection()?.query(AssertSqlSafe(sql)))
 }
 
+/// Every candidate query starts from the same eligible passages. PostgreSQL
+/// can inline this relation before applying each ranking leg's window.
+#[derive(Clone, Copy)]
+struct PassageScope<'a> {
+    table: &'a str,
+    root: Option<&'a str>,
+    kinds: Option<&'a str>,
+    directory_prefix: Option<&'a str>,
+}
+
+impl PassageScope<'_> {
+    fn query(&self, body: impl std::fmt::Display) -> Result<AnyQuery<'static>> {
+        let table = self.table;
+        let sql = format!(
+            "WITH eligible AS NOT MATERIALIZED (
+                SELECT * FROM {table}
+                WHERE ($1::text IS NULL OR root=$1)
+                  AND ($2::jsonb IS NULL OR kind IN (SELECT jsonb_array_elements_text($2::jsonb)))
+                  AND ($3::text IS NULL OR starts_with(path,$3))
+            ) {body}"
+        );
+        Ok(query(sql)?
+            .bind(self.root)
+            .bind(self.kinds)
+            .bind(self.directory_prefix))
+    }
+}
+
 /// Use a count relation only for callers that ask for totals. Its left join
 /// preserves the total when pagination advances beyond the final match.
 fn page_sql(source: &str, order: &str, limit: &str, offset: &str, count: bool) -> String {
@@ -361,15 +400,13 @@ fn page_sql(source: &str, order: &str, limit: &str, offset: &str, count: bool) -
 }
 
 /// A narrow posting scan and scoped corpus statistics, shared by lexical and
-/// hybrid modes. Embeddings and passage bodies never enter these relations.
+/// hybrid modes. Check heading metadata only for passages matching every query term.
 fn lexical_sql(table: &str) -> String {
     format!(
         r#"
         scope AS MATERIALIZED (
             SELECT p.id,l.length AS document_length
-            FROM {table} p JOIN {table}_lengths l ON l.passage_id=p.id
-            WHERE ($1::text IS NULL OR p.root=$1)
-                AND ($2::jsonb IS NULL OR p.kind IN (SELECT jsonb_array_elements_text($2::jsonb)))
+            FROM eligible p JOIN {table}_lengths l ON l.passage_id=p.id
         ), statistics AS MATERIALIZED (
             SELECT count(*)::double precision AS documents,
                 greatest(coalesce(avg(document_length),1),1)::double precision AS average_length
@@ -377,67 +414,72 @@ fn lexical_sql(table: &str) -> String {
         ), term_frequencies AS MATERIALIZED (
             SELECT t.term,t.passage_id,t.tf,p.document_length,
                 count(*) OVER (PARTITION BY t.term)::double precision AS document_frequency
-            FROM jsonb_array_elements_text($3::jsonb) q(term)
+            FROM jsonb_array_elements_text($4::jsonb) q(term)
                 CROSS JOIN LATERAL (
                     SELECT passage_id,tf,term FROM {table}_terms
                     WHERE md5(term)=md5(q.term) AND term=q.term OFFSET 0
                 ) t
                 JOIN scope p ON p.id=t.passage_id
-        ), lexical_scores AS (
-            SELECT t.passage_id AS id,
+        ), bm25 AS (
+            SELECT t.passage_id AS id,count(*) AS matches,
                 sum(greatest(0.000001,ln((s.documents-t.document_frequency+0.5)/(t.document_frequency+0.5)))
                     * (t.tf*2.2)/(t.tf+1.2*(0.25+0.75*t.document_length/s.average_length))) AS score
             FROM term_frequencies t
                 CROSS JOIN statistics s
             GROUP BY t.passage_id
+        ), query_words AS (
+            SELECT ARRAY(SELECT jsonb_array_elements_text($4::jsonb)) AS words
+        ), lexical_scores AS (
+            SELECT b.id,b.score + CASE WHEN h.matched THEN 1.0 ELSE 0.0 END AS score,
+                coalesce(h.matched,false) AS heading_match
+            FROM bm25 b CROSS JOIN query_words q
+            LEFT JOIN LATERAL (
+                SELECT q.words <@ (f.parents || f.title)
+                    AND q.words && f.title AND NOT q.words <@ f.title AS matched
+                FROM {table} p CROSS JOIN LATERAL (
+                    SELECT string_to_array(split_part(p.identifiers,chr(10),2),' ') AS parents,
+                        string_to_array(split_part(p.identifiers,chr(10),3),' ') AS title
+                ) f
+                WHERE cardinality(q.words)>1 AND b.matches=cardinality(q.words)
+                    AND p.id=b.id AND p.kind='note' AND strpos(p.identifiers,chr(10))>0
+            ) h ON true
         )
     "#
     )
 }
 
 async fn text_hits(
-    table: &str,
+    scope: PassageScope<'_>,
     request: &Search,
-    root: Option<&str>,
-    kinds: Option<String>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<RankedRow>> {
     if request.terms.trim().is_empty() {
         let sql = format!(
-            "WITH matches AS (SELECT id,0::double precision AS score FROM {table} \
-             WHERE ($1::text IS NULL OR root=$1) AND ($2::jsonb IS NULL OR kind IN \
-             (SELECT jsonb_array_elements_text($2::jsonb)))) {}",
+            ", matches AS (SELECT id,0::double precision AS score FROM eligible) {}",
             page_sql(
                 "matches",
                 "score DESC,id",
-                "$3::bigint",
                 "$4::bigint",
+                "$5::bigint",
                 request.count
             )
         );
-        return query(sql)?
-            .bind(root)
-            .bind(kinds)
-            .bind(limit)
-            .bind(offset)
-            .select_as()
-            .await;
+        return scope.query(sql)?.bind(limit).bind(offset).select_as().await;
     }
     let sql = format!(
-        "WITH {} {}",
-        lexical_sql(table),
+        ", {} {}",
+        lexical_sql(scope.table),
         page_sql(
             "lexical_scores",
             "score DESC,id",
-            "$4::bigint",
             "$5::bigint",
+            "$6::bigint",
             request.count
         )
     );
-    query(sql)?
-        .bind(root)
-        .bind(kinds)
+    scope
+        .query(sql)?
         .bind(serde_json::to_string(&query_terms(&request.terms))?)
         .bind(limit)
         .bind(offset)
@@ -446,10 +488,8 @@ async fn text_hits(
 }
 
 async fn semantic_hits(
-    table: &str,
+    scope: PassageScope<'_>,
     request: &Search,
-    root: Option<&str>,
-    kinds: Option<String>,
     vector: Vector,
     minimum: f64,
     limit: i64,
@@ -457,31 +497,26 @@ async fn semantic_hits(
 ) -> Result<Vec<RankedRow>> {
     // Finite cosine distances sort before NaN and null distances. The similarity
     // threshold therefore selects a prefix of this nearest-neighbor page.
-    let scope = "($1::text IS NULL OR root=$1) AND ($2::jsonb IS NULL OR kind IN \
-        (SELECT jsonb_array_elements_text($2::jsonb)))";
-    let nearest = format!(
-        "SELECT id,embedding <=> $3::vector AS distance FROM {table} \
-         WHERE {scope} ORDER BY embedding <=> $3::vector,id \
-         LIMIT $5::bigint OFFSET $6::bigint"
-    );
+    let nearest = "SELECT id,embedding <=> $4::vector AS distance FROM eligible \
+         ORDER BY embedding <=> $4::vector,id \
+         LIMIT $6::bigint OFFSET $7::bigint";
     let sql = if request.count {
         format!(
             "SELECT page.id,totals.total FROM \
-             (SELECT count(*) AS total FROM {table} WHERE {scope} \
-                 AND (embedding <=> $3::vector)<=1.0-$4::double precision) totals \
+             (SELECT count(*) AS total FROM eligible \
+                 WHERE (embedding <=> $4::vector)<=1.0-$5::double precision) totals \
              LEFT JOIN (SELECT id,distance FROM ({nearest}) nearest \
-                 WHERE distance<=1.0-$4::double precision) page ON true \
+                 WHERE distance<=1.0-$5::double precision) page ON true \
              ORDER BY page.distance,page.id"
         )
     } else {
         format!(
             "SELECT id,0::bigint AS total FROM ({nearest}) nearest \
-             WHERE distance<=1.0-$4::double precision ORDER BY distance,id"
+             WHERE distance<=1.0-$5::double precision ORDER BY distance,id"
         )
     };
-    query(sql)?
-        .bind(root)
-        .bind(kinds)
+    scope
+        .query(sql)?
         .bind(vector)
         .bind(minimum)
         .bind(limit)
@@ -491,10 +526,8 @@ async fn semantic_hits(
 }
 
 async fn hybrid_hits(
-    table: &str,
+    scope: PassageScope<'_>,
     request: &Search,
-    root: Option<&str>,
-    kinds: Option<String>,
     vector: Vector,
     minimum: f64,
     text_weight: f64,
@@ -507,8 +540,7 @@ async fn hybrid_hits(
     // tokenizing its passage bodies. The source-scored prefix stays page-independent.
     let source_query = SourceQuery::new(&request.terms);
     let rerank = CAPTURE.try_with(|state| state.rerank).unwrap_or(false);
-    let eligible_kinds: Option<Vec<String>> =
-        kinds.as_deref().map(serde_json::from_str).transpose()?;
+    let eligible_kinds: Option<Vec<String>> = scope.kinds.map(serde_json::from_str).transpose()?;
     let command = if !rerank
         && eligible_kinds
             .as_ref()
@@ -526,35 +558,32 @@ async fn hybrid_hits(
     };
     let sql = format!(
         r#"
-        WITH {lexical}, lexical_nearest AS (
-            SELECT id,score FROM lexical_scores ORDER BY score DESC,id LIMIT {window}
+        , {lexical}, lexical_nearest AS (
+            SELECT id,score,heading_match FROM lexical_scores ORDER BY score DESC,id LIMIT {window}
         ), lexical_window AS (
-            SELECT id,row_number() OVER (ORDER BY score DESC,id) AS position
+            SELECT id,heading_match,row_number() OVER (ORDER BY score DESC,id) AS position
             FROM lexical_nearest
         ), semantic_nearest AS (
-            SELECT id,embedding <=> $4::vector AS distance
-            FROM {table}
-            WHERE ($1::text IS NULL OR root=$1)
-                AND ($2::jsonb IS NULL OR kind IN (SELECT jsonb_array_elements_text($2::jsonb)))
-            ORDER BY embedding <=> $4::vector,id LIMIT {window}
+            SELECT id,embedding <=> $5::vector AS distance FROM eligible
+            ORDER BY embedding <=> $5::vector,id LIMIT {window}
         ), semantic_window AS (
             SELECT id,row_number() OVER (ORDER BY distance,id) AS position
-            FROM semantic_nearest WHERE distance<=1.0-$5::double precision
+            FROM semantic_nearest WHERE distance<=1.0-$6::double precision
         ), candidates AS (
-            SELECT coalesce(l.id,s.id) AS id,l.position AS lexical_rank,s.position AS semantic_rank
+            SELECT coalesce(l.id,s.id) AS id,l.position AS lexical_rank,s.position AS semantic_rank,
+                coalesce(l.heading_match,false) AS heading_match
             FROM lexical_window l FULL OUTER JOIN semantic_window s ON s.id=l.id
         )
         SELECT p.id,p.root,p.path,p.symbol,p.kind,p.start_line,p.end_line,p.declaration_line,
             p.signature,CASE WHEN c.lexical_rank<=20 OR c.semantic_rank<=20 THEN p.text ELSE '' END AS text,
-            c.lexical_rank,c.semantic_rank,0::double precision AS relation,
+            c.lexical_rank,c.semantic_rank,c.heading_match,0::double precision AS relation,
             coalesce(c.lexical_rank<=20 OR c.semantic_rank<=20,false) AS source_candidate
-        FROM candidates c JOIN {table} p ON p.id=c.id
+        FROM candidates c JOIN eligible p ON p.id=c.id
     "#,
-        lexical = lexical_sql(table)
+        lexical = lexical_sql(scope.table)
     );
-    let candidates: Vec<HybridPassage> = query(sql)?
-        .bind(root)
-        .bind(kinds.clone())
+    let candidates: Vec<HybridPassage> = scope
+        .query(sql)?
         .bind(serde_json::to_string(&query_terms(&request.terms))?)
         .bind(vector)
         .bind(minimum)
@@ -562,12 +591,17 @@ async fn hybrid_hits(
         .await?;
     // Caller/test seeds can be code declarations even when returned evidence is
     // filtered to tests. Only eligible definitions enter the ranked results.
-    let explicit_kinds = if matches!(source_query.intent, Intent::Tests | Intent::Callers) {
-        None
+    let explicit_scope = if scope.directory_prefix.is_none()
+        && matches!(source_query.intent, Intent::Tests | Intent::Callers)
+    {
+        PassageScope {
+            kinds: None,
+            ..scope
+        }
     } else {
-        kinds.as_deref()
+        scope
     };
-    let explicit = explicit_definitions(table, &source_query, root, explicit_kinds).await?;
+    let explicit = explicit_definitions(explicit_scope, &source_query).await?;
     let mut candidates: HashMap<i64, HybridPassage> = candidates
         .into_iter()
         .map(|passage| (passage.id, passage))
@@ -617,14 +651,8 @@ async fn hybrid_hits(
         } else {
             explicit_targets
         };
-        let related = related_passages(
-            table,
-            &targets,
-            root,
-            kinds.as_deref(),
-            source_query.intent == Intent::Tests,
-        )
-        .await?;
+        let related =
+            related_passages(scope, &targets, source_query.intent == Intent::Tests).await?;
         let mut candidates: HashMap<i64, HybridPassage> = scored
             .into_iter()
             .map(|(_, passage)| (passage.id, passage))
@@ -658,7 +686,7 @@ async fn hybrid_hits(
     let mut command_promotions = HashMap::new();
     if let Some(command) = command {
         command_promotions = command
-            .promote(table, &mut scored, text_weight, semantic_weight)
+            .promote(scope, &mut scored, text_weight, semantic_weight)
             .await?;
     }
     if rerank && source_query.intent == Intent::General {
@@ -671,11 +699,9 @@ async fn hybrid_hits(
         }
         if diagnostic_boosts.is_empty() {
             boosts = rerank_passages(
-                table,
+                scope,
                 &source_query,
                 &mut scored,
-                root,
-                kinds.as_deref(),
                 text_weight,
                 semantic_weight,
             )
@@ -726,11 +752,9 @@ async fn hybrid_hits(
 /// A file needs two independent places in the top five to warrant a local
 /// comparison. Select passages within its existing slots to preserve file order.
 async fn rerank_passages(
-    table: &str,
+    scope: PassageScope<'_>,
     source: &SourceQuery<'_>,
     scored: &mut Vec<(f64, HybridPassage)>,
-    root: Option<&str>,
-    kinds: Option<&str>,
     text_weight: f64,
     semantic_weight: f64,
 ) -> Result<HashMap<i64, f64>> {
@@ -773,23 +797,20 @@ async fn rerank_passages(
             .any(|p| p.declaration_line == *line && (p.start_line..=p.end_line).contains(line))
     });
     let nearby: Vec<HybridPassage> = if local.len() <= top_count || missing_opening {
-        query(format!(
-            r#"
+        scope
+            .query(
+                r#"
         SELECT id,root,path,symbol,kind,start_line,end_line,declaration_line,signature,text,
             NULL::bigint AS lexical_rank,NULL::bigint AS semantic_rank,
-            0::double precision AS relation,true AS source_candidate
-        FROM {table} p WHERE p.path=$1
-            AND ($2::text IS NULL OR p.root=$2)
-            AND ($3::jsonb IS NULL OR p.kind IN (SELECT jsonb_array_elements_text($3::jsonb)))
-        ORDER BY abs(p.start_line-$4),p.start_line,p.id LIMIT 16
-    "#
-        ))?
-        .bind(&path)
-        .bind(root)
-        .bind(kinds)
-        .bind(seed_line)
-        .select_as()
-        .await?
+            0::double precision AS relation,false AS heading_match,true AS source_candidate
+        FROM eligible p WHERE p.path=$4
+        ORDER BY abs(p.start_line-$5),p.start_line,p.id LIMIT 16
+    "#,
+            )?
+            .bind(&path)
+            .bind(seed_line)
+            .select_as()
+            .await?
     } else {
         Vec::new()
     };
@@ -811,6 +832,7 @@ async fn rerank_passages(
             if !existing.source_candidate {
                 passage.lexical_rank = existing.lexical_rank;
                 passage.semantic_rank = existing.semantic_rank;
+                passage.heading_match = existing.heading_match;
                 scored[i] = (
                     source.score(&passage, text_weight, semantic_weight),
                     passage,
@@ -864,68 +886,62 @@ async fn rerank_passages(
 }
 
 async fn explicit_definitions(
-    table: &str,
+    scope: PassageScope<'_>,
     source: &SourceQuery<'_>,
-    root: Option<&str>,
-    kinds: Option<&str>,
 ) -> Result<Vec<HybridPassage>> {
     let symbols = source.explicit_symbols();
     if symbols.is_empty() {
         return Ok(Vec::new());
     }
-    query(format!(r#"
+    scope.query(r#"
         SELECT id,root,path,symbol,kind,start_line,end_line,declaration_line,signature,text,
-            NULL::bigint AS lexical_rank,NULL::bigint AS semantic_rank,0::double precision AS relation,
+            NULL::bigint AS lexical_rank,NULL::bigint AS semantic_rank,0::double precision AS relation,false AS heading_match,
             true AS source_candidate
-        FROM {table} WHERE symbol IN (SELECT jsonb_array_elements_text($1::jsonb))
+        FROM eligible WHERE symbol IN (SELECT jsonb_array_elements_text($4::jsonb))
             AND declaration_line BETWEEN start_line AND end_line
-            AND ($2::text IS NULL OR root=$2)
-            AND ($3::jsonb IS NULL OR kind IN (SELECT jsonb_array_elements_text($3::jsonb)))
         ORDER BY path,start_line,id LIMIT 64
-    "#))?.bind(serde_json::to_string(&symbols)?).bind(root).bind(kinds).select_as().await
+    "#)?.bind(serde_json::to_string(&symbols)?).select_as().await
 }
 
 async fn related_passages(
-    table: &str,
+    scope: PassageScope<'_>,
     targets: &[(String, String, f64)],
-    root: Option<&str>,
-    kinds: Option<&str>,
     tests_only: bool,
 ) -> Result<Vec<HybridPassage>> {
     if targets.is_empty() {
         return Ok(Vec::new());
     }
+    let table = scope.table;
     let model = if table == "base_passages" {
         crate::MODEL
     } else {
         crate::CODE_MODEL
     };
-    query(format!(r#"
-        WITH targets AS (
+    scope.query(format!(r#"
+        , targets AS (
             SELECT item->>0 AS root,item->>1 AS symbol,(item->>2)::double precision AS boost
-            FROM jsonb_array_elements($1::jsonb) item
+            FROM jsonb_array_elements($4::jsonb) item
         ), unambiguous AS (
             SELECT t.* FROM targets t WHERE (
                 SELECT count(*) FROM {table} p WHERE p.root=t.root AND p.symbol=t.symbol
+                    AND ($3::text IS NULL OR starts_with(p.path,$3))
                     AND p.declaration_line BETWEEN p.start_line AND p.end_line
             )=1
         ), related AS (
             SELECT caller.id,max(t.boost) AS relation FROM unambiguous t
             CROSS JOIN LATERAL (
                 SELECT DISTINCT p.id,p.path,p.start_line
-                FROM passage_calls c JOIN {table} p ON p.id=c.passage_id
-                WHERE c.model=$2 AND c.root=t.root AND c.name=t.symbol
-                    AND ($3::text IS NULL OR p.root=$3)
-                    AND ($4::jsonb IS NULL OR p.kind IN (SELECT jsonb_array_elements_text($4::jsonb)))
-                    AND (NOT $5::boolean OR p.kind='test')
+                FROM passage_calls c JOIN eligible p ON p.id=c.passage_id
+                WHERE c.model=$5 AND c.root=t.root AND c.name=t.symbol
+                    AND (NOT $6::boolean OR p.kind='test')
                 ORDER BY p.path,p.start_line,p.id LIMIT 24
             ) caller GROUP BY caller.id
         )
         SELECT p.id,p.root,p.path,p.symbol,p.kind,p.start_line,p.end_line,p.declaration_line,
-            p.signature,p.text,NULL::bigint AS lexical_rank,NULL::bigint AS semantic_rank,r.relation,
+            p.signature,p.text,NULL::bigint AS lexical_rank,NULL::bigint AS semantic_rank,r.relation,false AS heading_match,
             true AS source_candidate
-        FROM related r JOIN {table} p ON p.id=r.id
-    "#))?.bind(serde_json::to_string(targets)?).bind(model).bind(root).bind(kinds)
+        FROM related r JOIN eligible p ON p.id=r.id
+    "#))?.bind(serde_json::to_string(targets)?).bind(model)
         .bind(tests_only).select_as().await
 }
 
@@ -948,18 +964,25 @@ pub(crate) async fn ranked_ids(
         .transpose()?;
     let limit = i64::try_from(request.limit.unwrap_or(1000)).unwrap_or(i64::MAX);
     let offset = i64::try_from(request.offset).unwrap_or(i64::MAX);
+    let prefix = CAPTURE
+        .try_with(|state| state.directory_prefix.clone())
+        .unwrap_or(None);
+    let scope = PassageScope {
+        table,
+        root,
+        kinds: kinds.as_deref(),
+        directory_prefix: prefix.as_deref(),
+    };
     let rows = match &request.ranking {
-        Ranking::Text => text_hits(table, request, root, kinds, limit, offset).await?,
+        Ranking::Text => text_hits(scope, request, limit, offset).await?,
         Ranking::Semantic {
             vector,
             min_similarity,
         } => {
             let vector = valid_vector(vector.as_ref())?;
             semantic_hits(
-                table,
+                scope,
                 request,
-                root,
-                kinds,
                 vector,
                 min_similarity.unwrap_or(0.0),
                 limit,
@@ -975,10 +998,8 @@ pub(crate) async fn ranked_ids(
         } => {
             let vector = valid_vector(vector.as_ref())?;
             hybrid_hits(
-                table,
+                scope,
                 request,
-                root,
-                kinds,
                 vector,
                 min_similarity.unwrap_or(0.0),
                 *text_weight,
@@ -1057,12 +1078,12 @@ mod tests {
 
     #[tokio::test]
     async fn diagnostic_scopes_isolate_concurrent_requests() {
-        let first = capture(true, true, async {
+        let first = capture(true, true, None, async {
             tokio::task::yield_now().await;
             record(1, evidence(0.3));
             CAPTURE.with(|state| state.rerank)
         });
-        let second = capture(true, false, async {
+        let second = capture(true, false, None, async {
             record(1, evidence(0.7));
             tokio::task::yield_now().await;
             CAPTURE.with(|state| state.rerank)
@@ -1078,7 +1099,7 @@ mod tests {
 
     #[tokio::test]
     async fn diagnostics_are_absent_unless_requested() {
-        let (_, records) = capture(false, true, async {
+        let (_, records) = capture(false, true, None, async {
             record(1, evidence(0.3));
         })
         .await;

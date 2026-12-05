@@ -1,0 +1,124 @@
+{
+  "measured_on": "2026-12-04",
+  "method": {
+    "entrypoint": "real semlar CLI",
+    "database": "disposable PostgreSQL",
+    "baseline": "Executable built before both ranking changes",
+    "comparison": "Before and after executions use the same committed snapshot for each model, with no refresh between executions",
+    "source_hash_parity_across_models": true,
+    "search_mode": "hybrid",
+    "search_root": "frozen corpus",
+    "search_limit": 20,
+    "trace_limit": 20,
+    "citation_resolution": "Every successful result handle resolved through semlar get HANDLE --json"
+  },
+  "corpus": {
+    "source_revision": "dd0f2a8d77c372bd5109358f24ebc601ea8ade47",
+    "working_changes_included": true,
+    "file_count": 67,
+    "manifest_encoding": "Compact JSON of sorted relative-path/source-SHA-256 pairs",
+    "manifest_sha256": "c460e1a7655419c233877dc47407edee2ebca6d1319b53f138d72d6787df634f"
+  },
+  "models": [
+    {
+      "name": "potion-base-32M",
+      "passages": 1288,
+      "measurements": [
+        {
+          "operation": "search",
+          "query": "Why does `semlar refs` reject a lookup pasted across two lines?",
+          "before_first_correct_rank": 5,
+          "after_first_correct_rank": 3,
+          "evidence": "guard"
+        },
+        {
+          "operation": "search",
+          "query": "Why does semlar refs reject a lookup pasted across two lines?",
+          "before_first_correct_rank": 5,
+          "after_first_correct_rank": 3,
+          "evidence": "guard"
+        },
+        {
+          "operation": "trace",
+          "input_origin": "Actual stderr and stdout from failed semlar index ROOT/src --json after indexing ROOT",
+          "query_normalized": "overlapping index roots: ROOT and ROOT/src; use their common root",
+          "path_expansion": "ROOT was the absolute frozen corpus path",
+          "before_first_correct_rank": null,
+          "before_outcome": "No hit",
+          "after_first_correct_rank": 1,
+          "evidence": "emitter"
+        }
+      ]
+    },
+    {
+      "name": "potion-code-16M-v2",
+      "passages": 1276,
+      "measurements": [
+        {
+          "operation": "search",
+          "query": "Why does `semlar refs` reject a lookup pasted across two lines?",
+          "before_first_correct_rank": 4,
+          "after_first_correct_rank": 2,
+          "evidence": "guard"
+        },
+        {
+          "operation": "search",
+          "query": "Why does semlar refs reject a lookup pasted across two lines?",
+          "before_first_correct_rank": 5,
+          "after_first_correct_rank": 3,
+          "evidence": "guard"
+        },
+        {
+          "operation": "trace",
+          "input_origin": "Actual stderr and stdout from failed semlar index ROOT/src --json after indexing ROOT",
+          "query_normalized": "overlapping index roots: ROOT and ROOT/src; use their common root",
+          "path_expansion": "ROOT was the absolute frozen corpus path",
+          "before_first_correct_rank": null,
+          "before_outcome": "No hit",
+          "after_first_correct_rank": 1,
+          "evidence": "emitter"
+        }
+      ]
+    }
+  ],
+  "evidence": {
+    "guard": {
+      "path": "src/refs.rs",
+      "declaration": "refs_in_root",
+      "resolved_excerpt": "    crate::require!(\n        !literal.trim().is_empty() && !literal.contains(['\\n', '\\r', '\\0']),\n        \"provide a non-empty single-line literal\"\n    );"
+    },
+    "emitter": {
+      "path": "src/store.rs",
+      "declaration": "reject_overlapping_roots",
+      "matched_fragment": "overlapping index roots: {a} and {b}; use their common root",
+      "reported_line": "The string literal emitting the diagnostic",
+      "resolved_excerpt": "            require!(\n                !Path::new(b).starts_with(a),\n                \"overlapping index roots: {a} and {b}; use their common root\"\n            );"
+    }
+  },
+  "changes": [
+    {
+      "path": "src/ranked_search/named_command.rs",
+      "behavior": "A witnessed implementation for an explicitly named failing command and two direct supporting excerpts occupy the first three promotion slots",
+      "selection": "Existing command parsing, symptom scoring, ambiguity rules and kind restrictions"
+    },
+    {
+      "path": "src/trace.rs",
+      "behavior": "Order bounded full-text candidates by PostgreSQL ts_rank_cd followed by passage ID",
+      "baseline_failure": "The first 256 passage IDs could omit the emitting declaration",
+      "verification": "Existing source-literal checks determine which selected candidates become hits",
+      "location_precedence": "Observed file locations retain precedence"
+    }
+  ],
+  "regression_controls": [
+    "usage questions",
+    "kind filtering",
+    "unknown commands",
+    "pagination",
+    "ambiguous declarations",
+    "observed-location precedence",
+    "ambiguous paths",
+    "generic diagnostics",
+    "source-literal verification",
+    "bounded inputs"
+  ]
+}

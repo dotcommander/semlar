@@ -1,6 +1,7 @@
 mod common;
 use anyhow::{Context, Result, ensure};
 use common::*;
+use laravel::db::sqlx::{self, Connection, PgConnection};
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 
@@ -114,6 +115,14 @@ fn changed_declarations_direct_tests_and_mentions_have_same_root_citations() -> 
             "missing {symbol} {reason}: {result}"
         );
     }
+    let ordered: Vec<_> = array(&result, "sources")
+        .iter()
+        .map(|s| s["symbol"].as_str().unwrap())
+        .collect();
+    let position = |symbol: &str| ordered.iter().position(|s| *s == symbol).unwrap();
+    assert!(position("publish_job") < position("dispatch"));
+    assert!(position("dispatch") < position("handles_empty_queue"));
+    assert!(position("handles_empty_queue") < position("Operations"));
     let mut handles = std::collections::BTreeSet::new();
     for source in array(&result, "sources") {
         assert_eq!(source["root"], root.to_str().unwrap());
@@ -172,14 +181,99 @@ fn mismatching_diffs_abstain_and_committed_content_survives_offline_sources() ->
     let offline = root.with_file_name("offline");
     fs::rename(&root, &offline)?;
     assert!(!array(&review(&fixture, PATCH, Some(&root), 4000)?, "sources").is_empty());
-    assert!(review(&fixture, PATCH, Some(&offline), 4000).is_err());
+    let output = fixture.output(
+        BASE,
+        &[
+            "review-context",
+            "--root",
+            offline.to_str().unwrap(),
+            "--json",
+        ],
+        PATCH,
+    )?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(
+        error.contains(&format!(
+            "review root is not registered in this index: {}",
+            offline.display()
+        )),
+        "{error}"
+    );
     Ok(())
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires PostgreSQL and pinned model assets"]
-fn duplicate_roots_require_disambiguation_and_deleted_or_note_changes_are_unmatched() -> Result<()>
-{
+async fn scoped_file_lookup_reads_one_row_among_100001() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("selected")?;
+    let foreign = fixture.root("foreign")?;
+    let source = "pub fn publish_job() {\n    let new_value = 2;\n}\n";
+    // Include a real declaration with the same relative path in the other root.
+    for dir in [&root, &foreign] {
+        fs::write(dir.join("worker.rs"), source)?;
+    }
+    fixture.index(BASE, &[&root, &foreign])?;
+    let mut db = PgConnection::connect(&fixture.url).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO files(model,root,path,hash)
+         SELECT $1,$2,$2 || '/' || n::text,'fixture' FROM generate_series(1,99999) n",
+    )
+    .bind(BASE)
+    .bind(foreign.to_str().unwrap())
+    .execute(&mut db)
+    .await?;
+    assert_eq!(inserted.rows_affected(), 99999);
+    sqlx::query("ANALYZE files").execute(&mut db).await?;
+    let query = format!(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {}",
+        include_str!("../src/review_client/scoped_files.sql")
+    );
+    let plan: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .bind(BASE)
+        .bind(root.to_str().unwrap())
+        .fetch_one(&mut db)
+        .await?;
+    let top = &plan[0]["Plan"];
+    assert_eq!(top["Actual Rows"].as_f64(), Some(1.0), "{top}");
+    let scan = if top["Node Type"] == "Sort" {
+        &top["Plans"][0]
+    } else {
+        top
+    };
+    assert_eq!(scan["Node Type"], "Index Scan", "{top}");
+    assert_eq!(scan["Relation Name"], "files");
+    let condition = scan["Index Cond"]
+        .as_str()
+        .context("missing index condition")?;
+    assert!(
+        condition.contains("model =") && condition.contains("root ="),
+        "{top}"
+    );
+    assert_eq!(scan["Actual Loops"], 1);
+    assert_eq!(scan["Actual Rows"].as_f64(), Some(1.0));
+    for key in ["Rows Removed by Filter", "Rows Removed by Index Recheck"] {
+        if let Some(count) = scan.get(key) {
+            assert_eq!(count.as_f64(), Some(0.0), "{top}");
+        }
+    }
+    eprintln!("100,001 files, scoped query plan: {top}");
+
+    let result = review(&fixture, PATCH, Some(&root), 4000)?;
+    assert_eq!(result["status"], "complete");
+    assert!(!array(&result, "sources").is_empty());
+    for source in array(&result, "sources") {
+        assert_eq!(source["root"], root.to_str().unwrap());
+        assert_citation(&fixture, BASE, source)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL and pinned model assets"]
+async fn duplicate_roots_require_disambiguation_and_deleted_or_note_changes_are_unmatched()
+-> Result<()> {
     let (fixture, root) = setup()?;
     let other = fixture.root("other")?;
     fs::write(other.join("worker.rs"), fs::read(root.join("worker.rs"))?)?;
@@ -188,6 +282,25 @@ fn duplicate_roots_require_disambiguation_and_deleted_or_note_changes_are_unmatc
         "#[test]\nfn foreign_test() { publish_job(); }\n",
     )?;
     fixture.index(BASE, &[&other])?;
+    let mut connection = PgConnection::connect(&fixture.url).await?;
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as(include_str!("../src/review_client/scoped_files.sql"))
+            .bind(BASE)
+            .bind(root.to_str().unwrap())
+            .fetch_all(&mut connection)
+            .await?;
+    let mut paths: Vec<_> = rows
+        .iter()
+        .map(|(owner, path, _)| {
+            assert_eq!(Path::new(owner), root);
+            Path::new(path)
+        })
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        ["guide.md", "worker.rs", "worker_test.rs"].map(|path| root.join(path))
+    );
     let result = review(&fixture, PATCH, None, 4000)?;
     assert!(array(&result, "sources").is_empty());
     assert!(
@@ -197,6 +310,13 @@ fn duplicate_roots_require_disambiguation_and_deleted_or_note_changes_are_unmatc
             .contains("ambiguous")
     );
     let result = review(&fixture, PATCH, Some(&root), 4000)?;
+    assert_eq!(result["status"], "complete");
+    let indexed = array(&result["hunks"][0], "index_handles");
+    let declaration = array(&result, "sources")
+        .iter()
+        .find(|s| s["symbol"] == "publish_job" && indexed.contains(&s["handle"]))
+        .context("missing indexed citation for publish_job in selected root")?;
+    assert_citation(&fixture, BASE, declaration)?;
     assert!(
         array(&result, "sources")
             .iter()
@@ -287,6 +407,7 @@ fn repository_relative_subdirectory_and_mnemonic_git_paths_resolve() -> Result<(
     let result = review(&fixture, patch, None, 2000)?;
     assert!(array(&result, "unmatched_hunks").is_empty());
     assert_eq!(result["sources"][0]["symbol"], "work");
+    assert_eq!(review(&fixture, patch, Some(&root), 2000)?, result);
     let (fixture, root) = setup()?;
     fs::create_dir(root.join("w"))?;
     fs::copy(root.join("worker.rs"), root.join("w/worker.rs"))?;
@@ -446,6 +567,38 @@ fn unpublished_working_diff_is_cited_and_unrelated_later_edits_preserve_index_ev
     assert!(!array(&verified["hunks"][0], "index_handles").is_empty());
     for source in array(&verified, "sources") {
         assert_citation(&fixture, BASE, source)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn related_candidates_across_batches_keep_order_reasons_and_omission_counts() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("fanout")?;
+    fs::write(root.join("targets.rs"), "fn work() {}\nfn more() {}\n")?;
+    let mut callers = String::new();
+    for i in 0..133 {
+        callers.push_str(&format!("fn caller_{i}() {{ work(); more(); }}\n"));
+    }
+    callers.push_str("fn unrelated() { /* network worké _work $work workwork */ }\n");
+    fs::write(root.join("callers.rs"), callers)?;
+    fixture.index(BASE, &[&root])?;
+    let patch =
+        "--- a/targets.rs\n+++ b/targets.rs\n@@ -0,0 +1,2 @@\n+fn work() {}\n+fn more() {}\n";
+    let full = review(&fixture, patch, Some(&root), 50000)?;
+    let sources = array(&full, "sources");
+    assert_eq!(sources.len(), 135);
+    assert_eq!(full["omitted_sources"], 0);
+    for (i, caller) in sources[2..].iter().enumerate() {
+        assert_eq!(caller["symbol"], format!("caller_{i}"));
+        assert_eq!(array(caller, "reasons").len(), 4);
+    }
+    for budget in [0, 250] {
+        let clipped = review(&fixture, patch, Some(&root), budget)?;
+        let returned = array(&clipped, "sources").len() + array(&clipped, "patch_sources").len();
+        assert_eq!(clipped["omitted_sources"], 136 - returned);
+        assert!(clipped["used_tokens"].as_u64().unwrap() <= budget as u64);
     }
     Ok(())
 }

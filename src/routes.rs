@@ -12,11 +12,13 @@ mod openai;
 
 pub fn root(route: &mut Router) {
     route.get("/health", health);
+    route.get("/v1/models", openai::models);
     route.post("/v1/embeddings", openai::embeddings);
 }
 
 pub fn api(route: &mut Router) {
     route.post("/embed", embed);
+    route.post("/rank", rank);
     route.post("/chunk", chunk);
     route.post("/search", search);
     route.post("/context", context);
@@ -89,7 +91,81 @@ async fn embed(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Re
     if let Err(message) = validate_texts(&request.texts) {
         laravel::abort!(422, message);
     }
-    let selected = match encoder.embedding_kind(request.model.as_deref()) {
+    let packed = format == "f32le";
+    with_embedding_model(&encoder, request.model.as_deref(), move |model| {
+        let embeddings = model.embed_batch(&request.texts)?;
+        let dim = embeddings[0].len();
+        let count = embeddings.len();
+        if packed {
+            let mut body = Vec::with_capacity(count * dim * size_of::<f32>());
+            for row in embeddings {
+                body.extend(row.into_iter().flat_map(f32::to_le_bytes));
+            }
+            return Ok(body
+                .with_header("content-type", "application/octet-stream")
+                .with_header("x-semlar-model", model.name())
+                .with_header("x-semlar-kind", kind)
+                .with_header("x-semlar-dim", dim.to_string())
+                .with_header("x-semlar-count", count.to_string()));
+        }
+        Ok(Json(Embeddings {
+            model: model.name().to_owned(),
+            dim,
+            count,
+            kind,
+            embeddings,
+        })
+        .into_response())
+    })
+    .await
+}
+
+#[derive(Deserialize, laravel::validation::Validate)]
+struct RankRequest {
+    query: String,
+    texts: Vec<String>,
+    model: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RankedPassage {
+    index: usize,
+    score: f64,
+}
+
+async fn rank(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Response> {
+    let request: RankRequest = request.json()?;
+    if request.query.trim().is_empty() || crate::binary_text(&request.query) {
+        laravel::abort!(422, "query must contain nonempty, printable text");
+    }
+    if let Err(message) = validate_texts(&request.texts) {
+        laravel::abort!(422, message);
+    }
+    with_embedding_model(&encoder, request.model.as_deref(), move |model| {
+        let query = model.embed(&request.query)?;
+        let passages = model.embed_batch(&request.texts)?;
+        let mut results = Vec::with_capacity(passages.len());
+        for (index, passage) in passages.into_iter().enumerate() {
+            let score: f64 = query
+                .iter()
+                .zip(passage)
+                .map(|(&q, p)| f64::from(q) * f64::from(p))
+                .sum();
+            anyhow::ensure!(score.is_finite(), "nonfinite passage score");
+            results.push(RankedPassage { index, score });
+        }
+        results.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
+        Ok(Json(json!({"model": model.name(), "results": results})).into_response())
+    })
+    .await
+}
+
+async fn with_embedding_model(
+    encoder: &Encoder,
+    requested: Option<&str>,
+    run: impl FnOnce(&crate::SearchModel) -> anyhow::Result<Response> + Send + 'static,
+) -> laravel::Result<Response> {
+    let selected = match encoder.embedding_kind(requested) {
         Ok(kind) => kind,
         Err(err) => laravel::abort!(422, err.to_string()),
     };
@@ -101,37 +177,13 @@ async fn embed(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Re
         }
     };
     let identity = model.identity().to_owned();
-    let texts = request.texts;
-    let embeddings = tokio::task::spawn_blocking(move || model.embed_batch(&texts)).await??;
-    if format == "f32le" {
-        let dim = embeddings[0].len();
-        let count = embeddings.len();
-        let mut body = Vec::with_capacity(count * dim * size_of::<f32>());
-        for row in embeddings {
-            body.extend(row.into_iter().flat_map(f32::to_le_bytes));
-        }
-        return Ok(body
-            .with_header("content-type", "application/octet-stream")
-            .with_header("x-semlar-model", selected.name())
-            .with_header("x-semlar-model-identity", identity)
-            .with_header("x-semlar-kind", kind)
-            .with_header("x-semlar-dim", dim.to_string())
-            .with_header("x-semlar-count", count.to_string()));
-    }
-    Ok(Json(Embeddings {
-        model: selected.name().to_owned(),
-        dim: embeddings[0].len(),
-        count: embeddings.len(),
-        kind,
-        embeddings,
-    })
-    .into_response()
-    .with_header("x-semlar-model-identity", identity))
+    let response = tokio::task::spawn_blocking(move || run(&model)).await??;
+    Ok(response.with_header("x-semlar-model-identity", identity))
 }
 
 fn unavailable_model(kind: crate::search_model::ModelKind) -> String {
     format!(
-        "Cannot load {}. Verify its assets with scripts/setup-model --model {} and retry.",
+        "Cannot load {}. Run semlar model install --model {} and retry. For a custom default model directory, set SEMLAR_MODEL_DIR.",
         kind.name(),
         kind.name()
     )
@@ -200,6 +252,7 @@ struct QueryRequest {
     kinds: Vec<PassageKind>,
     #[serde(default)]
     root: Option<String>,
+    dir: Option<String>,
     #[serde(default)]
     rerank: Option<bool>,
     #[serde(default)]
@@ -237,7 +290,10 @@ impl QueryRequest {
         if !(1..=1000).contains(&self.limit) {
             laravel::abort!(422, "limit must be between 1 and 1000");
         }
-        if let Some(root) = &self.root {
+        // Scoped retrieval resolves registration inside its search snapshot.
+        if self.options(false).relative_directory()?.is_none()
+            && let Some(root) = &self.root
+        {
             let path = std::path::Path::new(root).canonicalize().map_err(|_| {
                 laravel::Error::new(422, anyhow::anyhow!("root must be an existing directory"))
             })?;
@@ -253,6 +309,7 @@ impl QueryRequest {
         SearchOptions {
             kinds: &self.kinds,
             root: self.root.as_deref(),
+            dir: self.dir.as_deref(),
             explain,
             rerank: self.rerank,
         }

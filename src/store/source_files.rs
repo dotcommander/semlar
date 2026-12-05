@@ -229,7 +229,6 @@ fn read_bytes(file: impl io::Read, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(all(test, unix))]
 impl SourceRoot {
     pub fn read(
         &self,

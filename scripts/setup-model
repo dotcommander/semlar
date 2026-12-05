@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import os
 import shutil
+import sys
 import subprocess
 import tempfile
 from pathlib import Path
@@ -57,13 +58,14 @@ def main():
             target = stage / name
             source = next((d / name for d in sources if matches(d / name, digest)), None)
             if source:
-                print(f"Reusing {source}", flush=True)
+                print(f"Reusing {source}", file=sys.stderr, flush=True)
                 shutil.copyfile(source, target)
             else:
                 if shutil.which("curl") is None:
                     raise SystemExit(f"curl is required to download {name}; install curl or provide verified assets with --source")
-                print(f"Fetching {name} at {revision}", flush=True)
-                subprocess.run(["curl", "-fLsS", "--retry", "2", "-o", target,
+                print(f"Fetching {name} at {revision}", file=sys.stderr, flush=True)
+                progress = "--progress-bar" if sys.stderr.isatty() else "--silent"
+                subprocess.run(["curl", "-fL", progress, "--show-error", "--retry", "2", "-o", target,
                                 f"https://huggingface.co/minishlab/{model}/resolve/{revision}/{name}"], check=True)
             if not matches(target, digest):
                 raise SystemExit(f"SHA-256 mismatch for {name}")

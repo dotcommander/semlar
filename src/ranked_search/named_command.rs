@@ -1,6 +1,8 @@
 //! Use the indexed command spelling to locate a declaration, then use the
 //! remaining question words to choose a passage and its direct supporting calls.
-use super::{HybridPassage, Intent, SourceQuery, content_terms, diagnostic, query, sort_hybrid};
+use super::{
+    HybridPassage, Intent, PassageScope, SourceQuery, content_terms, diagnostic, sort_hybrid,
+};
 use laravel::Result;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -92,7 +94,7 @@ impl<'a> Command<'a> {
 
     pub(super) async fn promote(
         &self,
-        table: &str,
+        scope: PassageScope<'_>,
         scored: &mut Vec<(f64, HybridPassage)>,
         lexical: f64,
         semantic: f64,
@@ -111,9 +113,9 @@ impl<'a> Command<'a> {
         let fields =
             "p.id,p.root,p.path,p.symbol,p.kind,p.start_line,p.end_line,p.declaration_line,
             p.signature,p.text,NULL::bigint AS lexical_rank,NULL::bigint AS semantic_rank,
-            0::double precision AS relation,true AS source_candidate";
-        let implementations = query(format!("SELECT {fields} FROM {table} p
-            WHERE root IN (SELECT jsonb_array_elements_text($1::jsonb)) AND symbol=$2 AND kind='code'
+            0::double precision AS relation,false AS heading_match,true AS source_candidate";
+        let implementations = scope.query(format!("SELECT {fields} FROM eligible p
+            WHERE root IN (SELECT jsonb_array_elements_text($4::jsonb)) AND symbol=$5 AND kind='code'
             AND declaration_line>0 ORDER BY path,start_line,id LIMIT 64"))?
             .bind(serde_json::to_string(&roots)?).bind(self.symbol).select_as().await?;
         let ranks: HashMap<_, _> = scored
@@ -133,7 +135,13 @@ impl<'a> Command<'a> {
                 // Coverage is a fraction like the two rank signals. Incidental
                 // extra words in CLI help should not swamp both retrieval legs.
                 let coverage = overlap as f64 / self.symptoms.len() as f64;
-                let score = (lexical + semantic) * 0.5 * coverage
+                // A rejecting guard is stronger evidence than matching words
+                // in usage text or a continuation that only handles results.
+                let guard = p.text.lines().any(|line| {
+                    let line = line.trim_start();
+                    line.starts_with("crate::require!(") || line.starts_with("ensure!(")
+                });
+                let score = (lexical + semantic) * (0.5 * coverage + if guard { 1.0 } else { 0.0 })
                     + lexical * reciprocal(p.lexical_rank)
                     + semantic * reciprocal(p.semantic_rank);
                 matches.push((score, p));
@@ -145,23 +153,23 @@ impl<'a> Command<'a> {
             return Ok(promotions);
         };
         let p = &primary.1;
-        let model = if table == "base_passages" {
+        let model = if scope.table == "base_passages" {
             crate::MODEL
         } else {
             crate::CODE_MODEL
         };
         // Resolve call names across the root before restricting to this file.
         // Multiple chunks of one declaration count as a single target.
-        let helpers = query(format!("WITH called AS (
-                SELECT name FROM passage_calls WHERE model=$1 AND root=$2 AND passage_id=$3 AND name<>$4
+        let helpers = scope.query(format!(", called AS (
+                SELECT name FROM passage_calls WHERE model=$4 AND root=$5 AND passage_id=$6 AND name<>$7
                 ORDER BY name LIMIT 64
             ), local AS (
-                SELECT d.symbol FROM called c JOIN {table} d ON d.symbol=c.name
-                WHERE d.root=$2 AND d.kind='code' AND d.declaration_line>0
-                GROUP BY d.symbol HAVING count(DISTINCT (d.path,d.declaration_line))=1 AND min(d.path)=$5
+                SELECT d.symbol FROM called c JOIN eligible d ON d.symbol=c.name
+                WHERE d.root=$5 AND d.kind='code' AND d.declaration_line>0
+                GROUP BY d.symbol HAVING count(DISTINCT (d.path,d.declaration_line))=1 AND min(d.path)=$8
             )
-            SELECT {fields} FROM {table} p JOIN local ON local.symbol=p.symbol
-            WHERE p.root=$2 AND p.path=$5 AND p.kind='code' AND p.declaration_line>0
+            SELECT {fields} FROM eligible p JOIN local ON local.symbol=p.symbol
+            WHERE p.root=$5 AND p.path=$8 AND p.kind='code' AND p.declaration_line>0
             ORDER BY p.start_line,p.id LIMIT 64"))?
             .bind(model).bind(&p.root).bind(p.id).bind(&p.symbol).bind(&p.path).select_as().await?;
         let caller = crate::evidence::handle(
@@ -172,12 +180,15 @@ impl<'a> Command<'a> {
             &p.text,
         );
         let support = order(helpers);
-        let selected = std::iter::once((2, primary, None)).chain(
+        // An explicitly named failing command has a witnessed implementation.
+        // Keep its implementation and two supporting excerpts together so a
+        // wrapper cannot push the rejecting guard below the first three hits.
+        let selected = std::iter::once((0, primary, None)).chain(
             support
                 .into_iter()
                 .take(2)
                 .enumerate()
-                .map(|(i, row)| (3 + i, row, Some(caller.clone()))),
+                .map(|(i, row)| (1 + i, row, Some(caller.clone()))),
         );
         for (slot, (score, passage), called_from) in selected {
             let old = scored.iter().position(|(_, p)| p.id == passage.id);

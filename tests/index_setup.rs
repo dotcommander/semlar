@@ -60,6 +60,18 @@ fn redirected_index_leaves_pending_migrations_undone() -> Result<()> {
 }
 
 #[test]
+fn index_reports_disabled_pgvector() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("extension-setup")?;
+    fixture.sql("DROP EXTENSION vector CASCADE")?;
+    let output = fixture.output(BASE, &["index", root.to_str().unwrap(), "--json"], "")?;
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("pgvector") && error.contains("CREATE EXTENSION vector"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn redirected_index_reports_exact_custom_model_install() -> Result<()> {
     let fixture = Fixture::new()?;
     let root = fixture.root("model-setup")?;
@@ -93,6 +105,16 @@ fn successful_index_keeps_json_and_suggests_ask_and_scoped_search() -> Result<()
     assert!(output.contains("semlar ask 'When do retries stop?'"));
     assert!(output.contains("semlar search 'What does this project do?' --root '"));
     assert!(output.contains("project'\\''s notes"));
+    let search = fixture.json(
+        BASE,
+        &[
+            "search", "What does this project do?", "--root", root.to_str().unwrap(),
+            "--mode", "semantic", "--limit", "1", "--json",
+        ],
+    )?;
+    let cited = &search["hits"][0];
+    assert!(cited["handle"].as_str().unwrap().starts_with("sem1-"));
+    assert!(cited["text"].as_str().unwrap().contains("three retries"));
     let stats = fixture.index(BASE, &[&root])?;
     assert!(stats["total_passages"].as_u64().unwrap() > 0);
     assert!(stats.get("search").is_none());
