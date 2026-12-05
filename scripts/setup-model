@@ -59,6 +59,8 @@ def main():
                 print(f"Reusing {source}", flush=True)
                 shutil.copyfile(source, target)
             else:
+                if shutil.which("curl") is None:
+                    raise SystemExit(f"curl is required to download {name}; install curl or provide verified assets with --source")
                 print(f"Fetching {name} at {revision}", flush=True)
                 subprocess.run(["curl", "-fLsS", "--retry", "2", "-o", target,
                                 f"https://huggingface.co/minishlab/{model}/resolve/{revision}/{name}"], check=True)

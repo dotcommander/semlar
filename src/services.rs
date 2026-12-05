@@ -46,6 +46,10 @@ impl Encoder {
         })
     }
 
+    pub(crate) fn directory(&self) -> Option<&std::path::Path> {
+        self.directory.as_deref()
+    }
+
     pub fn name(&self) -> &'static str {
         self.kind.name()
     }

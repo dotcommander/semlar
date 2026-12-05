@@ -33,12 +33,12 @@ Usage: semlar [COMMAND] [OPTIONS]
   semlar find ordered_batch
 
 {heading}Get embeddings for an app{heading:#}
-  Run scripts/setup-model in the Semlar source checkout, then start semlar.
-  Send texts to /api/embed from a second terminal.
+  Run semlar serve --port 9000 and follow the model install prompt.
+  Copy the printed /api/embed request into a second terminal.
 
 {heading}Search a whole project{heading:#}
   Install the model and migrate a PostgreSQL database with pgvector.
-  Run semlar index ., then semlar search 'your question' --root .
+  Run semlar index ., then semlar search 'your question' in this checkout.
   Open a result with semlar get HANDLE.
 
 {note}The README has examples for all three tasks.{note:#}

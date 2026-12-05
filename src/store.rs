@@ -27,6 +27,8 @@ const UNCHANGED_PATH_BATCH: usize = 256;
 
 #[derive(Debug, Default, Serialize)]
 pub struct RefreshStats {
+    #[serde(skip)]
+    pub(crate) refreshed_paths: Vec<String>,
     pub roots: usize,
     pub files: usize,
     pub unchanged_files: usize,
@@ -347,6 +349,7 @@ async fn refresh_in(
     reject_overlapping_roots(&registered.union(&selected).cloned().collect())?;
     let mut stats = RefreshStats {
         roots: selected.len(),
+        refreshed_paths: selected.iter().cloned().collect(),
         model_identity: model.identity().to_owned(),
         ..Default::default()
     };

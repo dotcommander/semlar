@@ -1,46 +1,48 @@
 # HTTP API
 
-[Build Semlar and prepare the model](setup.md#build-the-cli-and-prepare-the-model), then start the server.
+<a id="embed-a-batch-of-text"></a>
+
+## Use embeddings in an app
+
+With the CLI installed, start the server in your first terminal. If the configured model is missing, an interactive startup offers to install it and then continues startup. The installer uses Python 3 and verifies the model, using curl if a download is needed. The embedding server runs without PostgreSQL.
 
 ```sh
-SERVER_HOST=127.0.0.1 SERVER_PORT=8787 semlar
+semlar serve --port 9000
 ```
 
-In a second terminal, run `curl -sS http://127.0.0.1:8787/health` to see the selected model and its dimensions. If you bind to a non-loopback hostname, configure the public origin with `APP_URL`. Browser reads are same-origin by default.
+Accept `Install now? [y/N]` to install the model. For unattended startup, prepare it with `semlar model install` first. Declining the prompt, passing `--no-interaction`, or redirecting input preserves lazy loading and prints the install command. A custom `SEMLAR_MODEL_DIR` must contain `config.json`, `tokenizer.json`, and `model.safetensors`. After binding, the server prints an embedding request with its actual address and port.
 
-## Read the committed index
-
-`POST /api/status` accepts `{"root":"/absolute/collection/path"}` and returns `root`, `registered`, `generation`, `model`, `model_identity`, `dimensions`, `chunker_version`, `notes_only`, `include_ignored`, `files`, and `passages`. It reads PostgreSQL without loading model assets or refreshing source files. `generation` is an opaque string, published in the same transaction as the root's indexed rows. An unknown root reports `registered=false` with an empty generation. A committed empty root reports `registered=true` with zero counts.
-
-Search requests with an explicit registered root return this metadata under `snapshot`, read from the same repeatable-read transaction as the hits. Hits include `source_sha256`, the full indexed source's SHA-256, and nullable `start_byte` and `end_byte` for its half-open UTF-8 excerpt. Refresh an older installation to populate these fields. The text retains the indexed document's exact bytes. Reopen the source and compare its digest and excerpt before presenting it as a current citation.
-
-On upgrade, admission flags describe the policy for the next refresh. Existing passages stay readable until that refresh commits. A registered root upgraded from an older index can have an empty generation until its first refresh. Run `semlar index /absolute/collection/path` and retry. Search and context return HTTP 422 when the requested root is missing or unregistered for the selected model. Send the same absolute root in status and search requests.
-
-<a id="search-indexed-code"></a>
-
-## Search indexed code or notes
-
-[Create the PostgreSQL database](setup.md#create-the-database) and index your repo with `semlar index "$PWD"` before using the search or context endpoints.
+In a second terminal, send two texts. This prints `2 vectors × 512 dimensions` after checking that each input received a vector of finite numbers.
 
 ```sh
-curl -sS http://127.0.0.1:8787/api/search \
+response=$(curl -fsS http://127.0.0.1:9000/api/embed \
   -H 'Content-Type: application/json' \
-  -d '{"query":"what happens when indexing fails?","kinds":["test"],"limit":3}'
+  -d '{"texts":["retry a failed job","resume an interrupted task"]}') &&
+  printf '%s\n' "$response" |
+  python3 -c '
+import json, math, sys
+vectors = json.load(sys.stdin)["embeddings"]
+if not (isinstance(vectors, list) and len(vectors) == 2 and all(
+    isinstance(v, list) and len(v) == 512 and
+    all(type(x) in (int, float) and math.isfinite(x) for x in v)
+    for v in vectors
+)):
+    sys.exit("Expected two vectors of 512 numbers each")
+print(f"{len(vectors)} vectors × {len(vectors[0])} dimensions")
+'
 ```
 
-Use `POST /api/context` for cited excerpts that fit a token budget. Send the same JSON and add `"budget":600` to request up to 600 tokens.
-
-Both endpoints accept `query`, `mode`, `root`, `kinds`, `limit` and `rerank`. Search also accepts `explain`. The default limit is 10 (range 1–1000). The default context budget is 2,000 tokens.
-
-## Embed a batch of text
+To see the raw JSON for the same request, run this command.
 
 ```sh
-curl -sS http://127.0.0.1:8787/api/embed \
+curl -fsS http://127.0.0.1:9000/api/embed \
   -H 'Content-Type: application/json' \
-  -d '{"texts":["retry a failed job","resume a queued task"]}'
+  -d '{"texts":["retry a failed job","resume an interrupted task"]}'
 ```
 
-Send 1–256 nonempty strings per request. The JSON response contains one vector per input, in the same order. The default `kind` is `document`. Use `"kind":"query"` for search queries.
+Send 1–256 nonempty strings per request. Vectors follow the input order, so your app can store each one with its record ID. The default `kind` is `document`. Use `"kind":"query"` for search queries.
+
+To check the active model and its dimensions, run `curl -fsS http://127.0.0.1:9000/health`. If you bind to a non-loopback hostname, configure the public origin with `APP_URL`. Browser reads are same-origin by default.
 
 ### Select the model per request
 
@@ -68,6 +70,30 @@ curl --fail-with-body -sS http://127.0.0.1:8787/api/embed \
 ```
 
 Read the row count and dimensions from `X-Semlar-Count` and `X-Semlar-Dim`. With NumPy, use `numpy.fromfile("embeddings.f32", dtype="<f4").reshape(count, dim)`. The response also identifies the model and input kind in `X-Semlar-Model` and `X-Semlar-Kind`.
+
+## Read the committed index
+
+`POST /api/status` accepts `{"root":"/absolute/collection/path"}` and returns `root`, `registered`, `generation`, `model`, `model_identity`, `dimensions`, `chunker_version`, `notes_only`, `include_ignored`, `files`, and `passages`. It reads PostgreSQL without loading model assets or refreshing source files. `generation` is an opaque string, published in the same transaction as the root's indexed rows. An unknown root reports `registered=false` with an empty generation. A committed empty root reports `registered=true` with zero counts.
+
+Search requests with an explicit registered root return this metadata under `snapshot`, read from the same repeatable-read transaction as the hits. Hits include `source_sha256`, the full indexed source's SHA-256, and nullable `start_byte` and `end_byte` for its half-open UTF-8 excerpt. Refresh an older installation to populate these fields. The text retains the indexed document's exact bytes. Reopen the source and compare its digest and excerpt before presenting it as a current citation.
+
+On upgrade, admission flags describe the policy for the next refresh. Existing passages stay readable until that refresh commits. A registered root upgraded from an older index can have an empty generation until its first refresh. Run `semlar index /absolute/collection/path` and retry. Search and context return HTTP 422 when the requested root is missing or unregistered for the selected model. Send the same absolute root in status and search requests.
+
+<a id="search-indexed-code"></a>
+
+## Search indexed code or notes
+
+[Create the PostgreSQL database](setup.md#create-the-database) and index your repo with `semlar index "$PWD"` before using the search or context endpoints.
+
+```sh
+curl -sS http://127.0.0.1:8787/api/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"what happens when indexing fails?","kinds":["test"],"limit":3}'
+```
+
+Use `POST /api/context` for cited excerpts that fit a token budget. Send the same JSON and add `"budget":600` to request up to 600 tokens.
+
+Both endpoints accept `query`, `mode`, `root`, `kinds`, `limit` and `rerank`. Search also accepts `explain`. The default limit is 10 (range 1–1000). The default context budget is 2,000 tokens.
 
 ## Use the OpenAI Python SDK
 

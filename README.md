@@ -18,12 +18,34 @@ semlar find 'retry|backoff' --ask 'When do retries stop?'
 
 In Semlar’s own checkout, use `semlar find ordered_batch` to see where embedding switches from serial to parallel processing.
 
-## Get embeddings for your app
+## Install Semlar on Apple Silicon macOS
 
-After [installing Semlar and downloading the model](#set-up-once), start the server. The embedding endpoint works without PostgreSQL or a repo index.
+Download the [v0.5.0 archive](https://github.com/dotcommander/semlar/releases/download/v0.5.0/semlar-0.5.0-macos-aarch64.tar.gz) and its [SHA-256 checksum](https://github.com/dotcommander/semlar/releases/download/v0.5.0/SHA256SUMS). These commands verify the download and install the executable:
 
 ```sh
-SERVER_HOST=127.0.0.1 SERVER_PORT=8787 semlar
+(
+  set -e
+  cd "$(mktemp -d)"
+  release=https://github.com/dotcommander/semlar/releases/download/v0.5.0
+  curl -fLO "$release/semlar-0.5.0-macos-aarch64.tar.gz"
+  curl -fLO "$release/SHA256SUMS"
+  shasum -a 256 -c SHA256SUMS
+  tar -xzf semlar-0.5.0-macos-aarch64.tar.gz
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 semlar-0.5.0-macos-aarch64/semlar "$HOME/.local/bin/semlar"
+)
+export PATH="$HOME/.local/bin:$PATH"
+semlar --version
+```
+
+The archive prints `Semlar 0.5.0` and supports question-only `find`. Install ripgrep (`brew install ripgrep`) if your checkout lacks the `rg` command. Build from the current source for interactive checkout selection and the first-run server prompt.
+
+## Get embeddings for your app
+
+With a build from the current source, start the server and accept the model installation prompt if it appears. The embedding endpoint works without PostgreSQL or a repo index.
+
+```sh
+semlar serve --host 127.0.0.1 --port 8787
 ```
 
 From another terminal, embed two texts in one request.
@@ -47,8 +69,8 @@ To split a document before embedding it, send its text to `POST /api/chunk`. Eac
 In the Semlar checkout, index the repo once. Then ask a question in your own words.
 
 ```sh
-semlar index "$PWD"
-semlar search 'When do we encode texts in parallel?' --root "$PWD" --kind code --limit 1
+semlar index .
+semlar search 'When do we encode texts in parallel?' --kind code --limit 1
 ```
 
 ```text

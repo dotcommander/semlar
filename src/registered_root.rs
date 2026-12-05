@@ -1,7 +1,31 @@
 //! Resolve a selected root within the same snapshot as its evidence.
 use anyhow::Context;
 use laravel::{Result, db::AnyTransaction};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Select the deepest registered ancestor using canonical, whole path components.
+pub(crate) async fn nearest_ancestor(model: &str, cwd: &Path) -> Result<Option<PathBuf>> {
+    let cwd = cwd.canonicalize().context("resolving current checkout")?;
+    let mut tx = crate::evidence::snapshot().await?;
+    let roots = tx
+        .query("SELECT path FROM roots WHERE model=$1")
+        .bind(model)
+        .select()
+        .await?;
+    let mut nearest = None;
+    for row in roots {
+        let root = PathBuf::from(row.try_get::<String>("path")?);
+        if cwd.starts_with(&root)
+            && nearest.as_ref().is_none_or(|previous: &PathBuf| {
+                root.components().count() > previous.components().count()
+            })
+        {
+            nearest = Some(root);
+        }
+    }
+    tx.commit().await?;
+    Ok(nearest)
+}
 
 #[derive(Debug, Clone, serde::Serialize, laravel::db::FromRow)]
 pub struct Snapshot {

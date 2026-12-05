@@ -2035,8 +2035,6 @@ dependencies = [
 [[package]]
 name = "laravel-rust"
 version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "720eb3a3e71c72853c23465cfdd6f479f707efaa06df2cc2b9d43393e6111bca"
 dependencies = [
  "anyhow",
  "axum",

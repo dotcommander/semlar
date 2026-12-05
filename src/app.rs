@@ -6,11 +6,8 @@ pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_migrations(laravel::db::migrations!("database/migrations"))
         .with_commands(|commands, _| {
-            // Laravel implements no-argument startup with its built-in serve command.
-            // Keep that default and retire the explicit spelling in the public CLI.
-            if std::env::args_os().nth(1).is_some() {
-                commands.add::<crate::console::RetiredServe>();
-            }
+            commands.add::<crate::console::model::Model>();
+            commands.add::<crate::console::model::Serve>();
         })
         .with_services(|app| {
             app.singleton(async |container| {

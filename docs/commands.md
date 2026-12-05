@@ -6,7 +6,7 @@
 semlar search 'how do we roll back a failed refresh?' --limit 5
 ```
 
-Hybrid search is the default. Use `--mode lexical` for terms in the source or `--mode semantic` for similar wording. Narrow the search with `--root PATH` or `--kind code`, `--kind test`, or `--kind note`.
+Start with hybrid `search` when you can describe the behavior but cannot name its implementation. Switch to `--mode lexical` when the words themselves matter, or `--mode semantic` when the source may express the idea differently. Interactive searches beneath an indexed checkout select its nearest registered root and print `Searching <root>`. Outside indexed checkouts they print `Searching all indexed roots`. Use `--root PATH` to choose the project or `--all-roots` to search every project. JSON, batch, redirected and `--no-interaction` searches retain global scope unless you supply `--root`. Ask for `--kind test` when you want an executable example, `--kind code` for the implementation, or `--kind note` for a written explanation.
 
 | When you want to… | Run |
 |---|---|

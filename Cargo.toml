@@ -29,7 +29,7 @@ blake3 = "1"
 sha2 = "0.11"
 ignore = "0.4"
 rayon = "1"
-laravel-rust = { version = "=0.1.4", default-features = false, features = ["database-postgres", "search"] }
+laravel-rust = { path = "vendor/laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres", "search"] }
 tree-sitter = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-go = "0.25"

@@ -1,5 +1,10 @@
 # Release notes
 
+## Unreleased
+
+- Interactive indexed searches select the nearest registered checkout. Use `--all-roots` for global results.
+- Start `semlar serve` to install a missing default-location model and print a two-text embedding request.
+
 ## 0.5.0
 
 - Ask a question in a checkout with `semlar find --ask 'When do retries stop?'`. The command uses ripgrep and prints the best matching source excerpt. Supply a regex to narrow the candidates.

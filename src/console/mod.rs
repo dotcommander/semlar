@@ -1,28 +1,19 @@
 //! Application console workflows registered by Laravel.
 mod cluster;
 mod impact;
+mod index_setup;
+pub(crate) mod model;
 mod rg_search;
 use crate::{PassageKind, Ranking, SearchIndex, SearchOptions, services::Encoder, store};
 use anyhow::{Context, Result};
 use laravel::{
-    console::{clap, command},
+    console::{Console, clap, command},
     container::Inject,
 };
 use std::{
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::PathBuf,
 };
-
-#[derive(clap::Parser)]
-#[command(name = "serve", hide = true, disable_help_flag = true)]
-pub(crate) struct RetiredServe;
-
-#[command]
-impl RetiredServe {
-    async fn handle(self) -> laravel::Result<()> {
-        crate::fail!("start the server by running semlar without a subcommand")
-    }
-}
 
 #[derive(clap::Args)]
 struct QueryArgs {
@@ -111,6 +102,7 @@ async fn index(
             "{} files, {} passages. Computed {} new embeddings.",
             stats.total_files, stats.total_passages, stats.new_embeddings
         );
+        index_setup::print_searches(&stats.refreshed_paths);
     }
     Ok(())
 }
@@ -187,8 +179,12 @@ async fn search(
     /// Show the ranking evidence for each hit.
     #[arg(long)]
     explain: bool,
+    /// Search every indexed root, including when inside an indexed checkout.
+    #[arg(long, conflicts_with_all = ["root", "rg_json"])]
+    all_roots: bool,
     #[command(flatten)] args: QueryArgs,
     encoder: Inject<Encoder>,
+    console: &mut Console,
 ) -> laravel::Result<()> {
     if let Some(input) = rg_json {
         rg_search::run(
@@ -202,7 +198,19 @@ async fn search(
         .await?;
         return Ok(());
     }
-    let index = SearchIndex::new(encoder.indexed_name()?)?;
+    let model = encoder.indexed_name()?;
+    let mut args = args;
+    let interactive = !stdin
+        && !args.json
+        && !console.no_interaction
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal();
+    if interactive && args.root.is_none() && !all_roots {
+        args.root = crate::registered_root::nearest_ancestor(model, &std::env::current_dir()?)
+            .await?
+            .map(|root| root.to_string_lossy().into_owned());
+    }
+    let index = SearchIndex::new(model)?;
     if stdin {
         loop {
             let mut line = String::new();
@@ -228,6 +236,19 @@ async fn search(
             emit_json(&result)?;
         } else {
             let mut out = io::stdout().lock();
+            if interactive {
+                match &args.root {
+                    Some(root) => writeln!(
+                        out,
+                        "Searching {}",
+                        PathBuf::from(root)
+                            .canonicalize()
+                            .unwrap_or_else(|_| PathBuf::from(root))
+                            .display()
+                    )?,
+                    None => writeln!(out, "Searching all indexed roots")?,
+                }
+            }
             for hit in result.hits {
                 writeln!(
                     out,
