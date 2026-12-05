@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Build and package the Apple Silicon macOS release executable."""
+"""Build or validate the Apple Silicon macOS release archive."""
 import argparse
 import json
 import os
 import platform
+import re
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -11,24 +13,107 @@ import tempfile
 from pathlib import Path
 
 
+ROOT = Path(__file__).resolve().parent.parent
+NOTICES = (
+    "LICENSE",
+    "THIRD_PARTY.md",
+    "vendor/model2vec-rs/LICENSE",
+    "vendor/model2vec-rs/src/fast_wordpiece/sem/GO-LICENSE",
+    "vendor/laravel-rust/LICENSE.md",
+)
+
+
+def build_paths(metadata):
+    cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    paths = {
+        Path.home(): "/builder",
+        cargo_home: "/cargo",
+        cargo_home / "registry": "/cargo/registry",
+        ROOT: "/src/semlar",
+        Path(metadata["target_directory"]): "/build",
+        Path(metadata.get("build_directory", metadata["target_directory"])): "/build",
+    }
+    # rustc and Clang prefer the last matching mapping. Include symlink aliases.
+    aliases = {str(alias): dest for path, dest in paths.items()
+               for alias in (path.absolute(), path.resolve())}
+    return sorted(aliases.items(), key=lambda pair: len(pair[0]))
+
+
+def compiler_env(paths):
+    env = os.environ.copy()
+    encoded = env.get("CARGO_ENCODED_RUSTFLAGS")
+    rustflags = encoded.split("\x1f") if encoded else env.get("RUSTFLAGS", "").split()
+    rustflags.append("--remap-path-scope=all")
+    rustflags.extend(f"--remap-path-prefix={src}={dest}" for src, dest in paths)
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(rustflags)
+    env["SEMLAR_RELEASE_RUSTC_WRAPPER"] = env.get("RUSTC_WRAPPER", "")
+    env["RUSTC_WRAPPER"] = str(ROOT / "scripts/release-rustc")
+    maps = shlex.join([f"-ffile-prefix-map={src}={dest}" for src, dest in paths])
+    for key in ("CFLAGS", "CXXFLAGS"):
+        env[key] = f"{env.get(key, '')} {maps}".strip()
+    # cc-rs otherwise splits flags on whitespace inside checkout names.
+    env["CC_SHELL_ESCAPED_FLAGS"] = "1"
+    return env
+
+
+def validate(archive, name, paths):
+    modes = {f"{name}/{file}": 0o644 for file in NOTICES}
+    modes[f"{name}/semlar"] = 0o755
+    forbidden = [os.fsencode(src) for src, _ in paths]
+    with tarfile.open(archive, "r:gz") as tar:
+        next_header = 0
+        for member in tar:
+            def reject(reason):
+                raise ValueError(f"{member.name}: {reason}")
+
+            if member.offset_data != next_header + tarfile.BLOCKSIZE or member.pax_headers:
+                reject("extended tar headers are forbidden")
+            next_header = member.offset_data + ((member.size + 511) // 512) * 512
+            mode = modes.pop(member.name, None)
+            if mode is None:
+                reject("unexpected or duplicate member")
+            if member.type != tarfile.REGTYPE or member.linkname:
+                reject("expected a regular file")
+            if (member.uid, member.gid, member.uname, member.gname) != (0, 0, "", ""):
+                reject("invalid archive ownership")
+            if member.mode != mode:
+                reject(f"expected mode {mode:04o}")
+            if member.name == f"{name}/semlar":
+                data = tar.extractfile(member).read()
+                if any(prefix in data for prefix in forbidden) or re.search(
+                    rb"/Users/[^/\x00\s]+/|/\.work/release/", data
+                ):
+                    reject("executable contains a local build path")
+        if modes:
+            raise ValueError(f"missing archive member: {next(iter(modes))}")
+        tar.fileobj.seek(next_header)
+        padding = tar.fileobj.read()
+        if len(padding) < 1024 or padding.strip(b"\0"):
+            raise ValueError("archive trailer: expected zero end markers and padding")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--output-dir", type=Path, help="archive destination (default: target/packages)"
-    )
+    command = parser.add_mutually_exclusive_group()
+    command.add_argument("--output-dir", type=Path, help="destination (default: target/packages)")
+    command.add_argument("--validate", type=Path, metavar="ARCHIVE", help="check a finished release")
     args = parser.parse_args()
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT,
+    ))
+    paths = build_paths(metadata)
+    if args.validate:
+        match = re.fullmatch(r"(semlar-\d+\.\d+\.\d+-macos-aarch64)\.tar\.gz", args.validate.name)
+        if not match:
+            parser.error("expected a versioned Semlar macOS archive filename")
+        validate(args.validate, match[1], paths)
+        print(f"Validated {args.validate.name}")
+        return
     if sys.platform != "darwin" or platform.machine() != "arm64":
         parser.error("Build this package on an Apple Silicon Mac.")
 
-    root = Path(__file__).resolve().parent.parent
-    metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
-        cwd=root,
-    ))
-    package = next(
-        package for package in metadata["packages"]
-        if Path(package["manifest_path"]) == root / "Cargo.toml"
-    )
+    package = next(package for package in metadata["packages"]
+                   if Path(package["manifest_path"]) == ROOT / "Cargo.toml")
     name = f"semlar-{package['version']}-macos-aarch64"
     output_dir = (args.output_dir or Path(metadata["target_directory"]) / "packages").resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -39,30 +124,30 @@ def main():
     build = subprocess.run(
         ["cargo", "build", "--release", "--locked", "--bin", "semlar",
          "--message-format=json-render-diagnostics"],
-        cwd=root, check=True, stdout=subprocess.PIPE, text=True,
+        cwd=ROOT, env=compiler_env(paths), check=True, stdout=subprocess.PIPE, text=True,
     )
     artifacts = (json.loads(line) for line in build.stdout.splitlines())
-    executable = next(
-        entry["executable"] for entry in artifacts
-        if entry.get("reason") == "compiler-artifact" and entry["package_id"] == package["id"]
-        and entry["target"]["name"] == "semlar" and entry.get("executable")
-    )
+    executable = Path(next(entry["executable"] for entry in artifacts
+                           if entry.get("reason") == "compiler-artifact"
+                           and entry["package_id"] == package["id"]
+                           and entry["target"]["name"] == "semlar" and entry.get("executable")))
     arch = subprocess.check_output(["lipo", "-archs", executable], text=True).strip()
     if arch != "arm64":
         parser.error(f"Expected an arm64 macOS executable, found {arch}")
+
     with tempfile.TemporaryDirectory(prefix="semlar-package-", dir=output_dir) as staging:
-        staging = Path(staging)
-        staged_archive = staging / archive.name
-        with tarfile.open(staged_archive, "w:gz") as tar:
-            tar.add(executable, arcname=f"{name}/semlar")
-            for filename in (
-                "LICENSE",
-                "THIRD_PARTY.md",
-                "vendor/model2vec-rs/LICENSE",
-                "vendor/model2vec-rs/src/fast_wordpiece/sem/GO-LICENSE",
-                "vendor/laravel-rust/LICENSE.md",
-            ):
-                tar.add(root / filename, arcname=f"{name}/{filename}")
+        staged_archive = Path(staging) / archive.name
+        with tarfile.open(staged_archive, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
+            for filename in ("semlar", *NOTICES):
+                source = executable if filename == "semlar" else ROOT / filename
+                member = tarfile.TarInfo(f"{name}/{filename}")
+                member.mode = 0o755 if filename == "semlar" else 0o644
+                member.uid = member.gid = 0
+                member.uname = member.gname = ""
+                with source.open("rb") as stream:
+                    member.size = os.fstat(stream.fileno()).st_size
+                    tar.addfile(member, stream)
+        validate(staged_archive, name, paths)
         # Publish atomically and preserve any concurrently created archive.
         os.link(staged_archive, archive)
     print(archive)
@@ -71,5 +156,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

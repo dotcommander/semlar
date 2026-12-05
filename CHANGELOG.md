@@ -1,5 +1,11 @@
 # Release notes
 
+## 0.8.1
+
+- The Apple Silicon archive uses neutral ownership and permissions. The packager checks its six members and scans the executable for local build paths before publication.
+- Run the [public retrieval benchmark](BENCHMARK.md#run-the-public-benchmark) against three source files from this tag with both pinned models.
+- The [patch-review examples](docs/commands.md#review-a-patch) use the Homebrew-installed `semlar` executable to review diffs and reopen saved patch citations.
+
 ## 0.8.0
 
 - Install on Apple Silicon macOS with `brew install dotcommander/tap/semlar`.

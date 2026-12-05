@@ -1,0 +1,10 @@
+#!/bin/sh
+# laravel-rust-http uses env!("CARGO_MANIFEST_DIR") in its error-page renderer.
+# rustc source prefix maps do not apply to environment string literals.
+if [ "${CARGO_PKG_NAME:-}" = laravel-rust-http ]; then
+    export CARGO_MANIFEST_DIR="/cargo/registry/src/laravel-rust-http-${CARGO_PKG_VERSION}"
+fi
+if [ -n "${SEMLAR_RELEASE_RUSTC_WRAPPER:-}" ]; then
+    exec "$SEMLAR_RELEASE_RUSTC_WRAPPER" "$@"
+fi
+exec "$@"

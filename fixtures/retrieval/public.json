@@ -1,0 +1,55 @@
+{
+  "methodology": "Three frozen Semlar source questions, five results per query, both pinned Potion models and lexical, semantic, and hybrid ranking. Warmup answers are excluded from measured latency. Each measured citation is reopened and checked against the frozen source bytes. Rankings and timings describe this three-file corpus.",
+  "roots": {
+    "semlar": "../.."
+  },
+  "files": [
+    {
+      "path": "semlar/src/registered_root.rs",
+      "sha256": "3f1701324c18bc1ff0e139b60e0c4aae93977f6c1b971a7025fc3f831524cc8b"
+    },
+    {
+      "path": "semlar/src/console/rg_search/local.rs",
+      "sha256": "69e1ddeececda8ffa8aef904017044ebc6162e7041ab02145dc419eff1072d08"
+    },
+    {
+      "path": "semlar/src/console/rg_search/find.rs",
+      "sha256": "40710bd2a435a6a02adb3a095a4d5a1f3c5436a100cd7ba99dbe9693188bcdec"
+    }
+  ],
+  "questions": [
+    {
+      "id": "indexed-root",
+      "query": "How does Semlar choose the nearest indexed root for the current checkout?",
+      "acceptable": [
+        {
+          "path": "semlar/src/registered_root.rs",
+          "line": 20,
+          "text": "                root.components().count() > previous.components().count()"
+        }
+      ]
+    },
+    {
+      "id": "matched-source-budget",
+      "query": "Where is the matched source byte budget charged after checking a question match?",
+      "acceptable": [
+        {
+          "path": "semlar/src/console/rg_search/local.rs",
+          "line": 60,
+          "text": "        budget.source_bytes += bytes.len() as u64;"
+        }
+      ]
+    },
+    {
+      "id": "regex-ripgrep",
+      "query": "Where does regex search invoke ripgrep with JSON output?",
+      "acceptable": [
+        {
+          "path": "semlar/src/console/rg_search/find.rs",
+          "line": 106,
+          "text": "    let mut command = Command::new(\"rg\");"
+        }
+      ]
+    }
+  ]
+}

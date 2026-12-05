@@ -1,10 +1,42 @@
-# Semlar 0.2 retrieval comparison
+# Semlar benchmarks
+
+## Run the public benchmark
+
+The [v0.8.1 fixture](fixtures/retrieval/public.json) asks three questions about Semlar itself. It records the source hashes and accepted lines for indexed-root selection, the matched-source budget, and regex search. The runner checks the frozen sources before indexing and verifies returned citations against their source text.
+
+Use Rust 1.99 or later with Cargo and a C/C++ toolchain, Python 3, curl, and a local PostgreSQL server with pgvector. The example assumes your login role can create a disposable database and enable pgvector. Run it in a shell with the PostgreSQL command-line tools on your path.
+
+```sh
+git clone --branch v0.8.1 --depth 1 https://github.com/dotcommander/semlar.git
+cd semlar
+cargo build --release --locked --bin semlar
+./scripts/setup-model --model potion-base-32M
+./scripts/setup-model --model potion-code-16M-v2
+(
+  set -e
+  db="semlar_bench_$$"
+  createdb -h localhost "$db"
+  trap 'dropdb -h localhost "$db"' EXIT
+  export DATABASE_URL="postgresql://localhost/$db"
+  target/release/semlar migrate --force
+  python3 scripts/retrieval_bench.py --phase laravel --binary target/release/semlar \
+    --warmup-rounds 1 --rounds 1 --out benchmark-v0.8.1.json
+)
+```
+
+The JSON report includes the three questions, ordered hits, line anchors, verified citation count and measured timings for lexical, semantic and hybrid search under each model. Compare rankings against the accepted lines. Timings depend on your hardware. Pass `--manifest PATH` to run a different frozen corpus.
+
+## Historical local measurements
+
+The tables below retain the corpora, executable versions and timing protocols used for each experiment.
+
+### Semlar 0.2 retrieval comparison
 
 Measured on an Apple M2 Max running macOS 27.2.1 with PostgreSQL 18.7 on December 2, 2026. The repaired application recovered the 0.1 file and passage hit counts in five model/mode combinations. Code hybrid matched its 28 file hits and returned 21 passage hits against 0.1's 22. For the remaining question, `rust-anything-24`, the correct file ranked first and the passage containing the cycle guard ranked seventh.
 
 These dated measurements cover code retrieval and the embedding benchmarks below. For current document-collection commands and citation semantics, see the [command guide](docs/commands.md).
 
-The frozen sibling `sem` benchmark has thirty questions and 130 source files across Go sem, Laravel for Rust, and rust-anything. The manifest SHA-256 is `209502a869cc41ff213a933eb3e586253aced3aa17bceab5700a418ba68413c1`. Every input hash matched. Each version indexed 123 files with its ordinary source filters, producing 6,114 base-model passages and 6,011 code-model passages.
+The historical `sem` corpus had thirty questions and 130 source files across Go sem, Laravel for Rust, and rust-anything. The manifest SHA-256 is `209502a869cc41ff213a933eb3e586253aced3aa17bceab5700a418ba68413c1`. Every input hash matched. Each version indexed 123 files with its ordinary source filters, producing 6,114 base-model passages and 6,011 code-model passages.
 
 A file hit means one of the first five results names an accepted source file. A passage hit also requires its reported line range to contain an accepted anchor line. The questions and anchors were frozen before scoring. Their relevance judgments cover a bounded set of accepted answers.
 
@@ -19,7 +51,7 @@ A file hit means one of the first five results names an accepted source file. A 
 
 All counts are out of thirty questions. The 0.1 baseline was freshly built from this repository's unmodified revision `ca6a03b4eefc958733813f20ce89f8046a6e70d7`. The before and repaired runs used the same persistent corpus paths, PostgreSQL database, passage IDs, and embedding vectors. Both models retained their original passage counts and encoder identities.
 
-## Warm query latency
+### Warm query latency
 
 Each before and repaired model/mode run used its own debug binary process. The process received the thirty queries twice for warmup, followed by seven measured repetitions. Medians and nearest-rank p95 values below cover 210 measured queries per mode. The application's `elapsed_us` measures each search. Discarded warmup queries include lazy model loading and initial connection work. Citation validation ran after each timed batch. Final measurements ran while the other fixture and benchmark loads were idle.
 
@@ -36,7 +68,7 @@ Code semantic search took longer in the repaired local run. Across the thirty qu
 
 An intermediate repair exposed a query-plan problem that repeatedly calculated scoped document statistics. That run was stopped before the final measurement. Its partial diagnostic results are retained separately from the paired before/final receipt.
 
-## Indexing and migration cost
+### Indexing and migration cost
 
 First-time indexing used separate fresh databases with the identical persistent frozen corpus. Timings include process startup, model loading, extraction, embedding, passage writes, and native search indexing. The repaired indexing measurement used the finalized index/storage implementation before the last query-only adjustment.
 
@@ -49,7 +81,7 @@ Each model reused 148 duplicate-content embeddings in both versions. The repaire
 
 On the populated paired database, migration `000002_add_passage_terms` took 4.20 seconds and `000003_inline_embeddings` took 2.10 seconds, including command startup. Applying all three migrations to the separate empty indexing database took 91 ms. One original pre-upgrade citation per model was saved before migration and resolved afterward with exactly the same handle, path, lines, and text. The final binary reported no pending migrations.
 
-## Citations and identities
+### Citations and identities
 
 The benchmark exercised the actual binaries, stdin batch queries, JSON output, all three ranking modes, and citation lookup. Every distinct returned citation was resolved through `get` and checked against its original search result and the exact source excerpt within its stated lines. All 523 citations from 0.1, 225 from before repair, and 523 from the final repaired run passed.
 
@@ -64,23 +96,7 @@ The base encoder identity was `potion-base-32M/encoding-v1/fca56a254fae6b1757b32
 
 HTTP behavior, concurrent refreshes, rollback, and the other evidence workflows have separate acceptance checks.
 
-## Reproduce
-
-Prepare both pinned models with `scripts/setup-model`. Retain the source checkouts named in `../sem/fixtures/retrieval/questions.json`. Build the 0.1 revision in a separate temporary checkout and build the current `semlar` binary. Create a dedicated PostgreSQL database, set `DATABASE_URL`, and run its migrations.
-
-```sh
-export DATABASE_URL=postgres://localhost/semlar_benchmark
-target/debug/semlar migrate --force
-python3 scripts/retrieval_bench.py \
-  --baseline-binary /path/to/0.1/target/release/semlar \
-  --baseline-revision ca6a03b4eefc958733813f20ce89f8046a6e70d7 \
-  --binary target/debug/semlar \
-  --out .work/retrieval-benchmark-reproduced.json
-```
-
-`--manifest` selects another location for the frozen manifest. A paired repair run can use `--phase laravel --label before` and `--phase laravel --label after` with the same `--work-dir`, database, and output file. The defaults discard two warmup rounds and measure seven rounds inside one process per mode. The harness writes per-query timing samples, top-five results, index statistics, source hashes, and binary identities.
-
-## Follow-up Laravel query and cache optimizations
+### Follow-up Laravel query and cache optimizations
 
 This comparison uses the repaired 0.2 binary above as the control. Each model and mode received the same thirty questions on the same PostgreSQL index. Separate debug processes ran in prior, optimized, optimized, prior order. Each process discarded one warmup round and timed three rounds, yielding 180 observations per binary per mode. Every ordered hit, including its citation and excerpt, matched. Thirty additional hybrid comparisons covered limits 5, 20, 21, 32 and 100, including root and source-kind filters.
 
@@ -95,11 +111,9 @@ This comparison uses the repaired 0.2 binary above as the control. Each model an
 
 Fresh indexing of the same 123 files in separate databases took 14.94 s before and 14.57 s after for base, and 51.89 s before and 51.79 s after for code. These are single paired observations per model. Both binaries produced matching index statistics and byte-identical ordered exports of passage IDs, paths, lines, excerpts, vectors and cached vectors with their keys. The integration fixture counted three embedding-cache insert statements for 205 new vectors, followed by zero additional inserts on an unchanged refresh.
 
-The paired measurements and binary-export digests are in `.work/benchmark/optimization-results.json`.
-
 A temporary instrumented build timed the optimized code-model semantic path separately. For 210 warm top-five queries, Laravel ranked-key retrieval (including query embedding) took 8.19 ms median and 9.27 ms p95. Loading the projected fields, restoring rank order and constructing citations took 1.29 ms median and 1.85 ms p95. Transaction setup and model identity checks sit outside these two timers. These measurements locate time within the optimized path.
 
-## Release comparison with pre-Laravel Semlar
+### Release comparison with pre-Laravel Semlar
 
 These timings compare Semlar 0.1 at `ca6a03b4` with the Laravel Rust 0.2 release build on the frozen corpus. Each model and mode ran two warmup rounds and seven measured rounds of 30 questions. Latencies cover the application's warm search path. The hit columns give the numbers of questions with an accepted file and an anchored passage among the first five results.
 
@@ -115,13 +129,13 @@ These timings compare Semlar 0.1 at `ca6a03b4` with the Laravel Rust 0.2 release
 
 The optional reranker moved the cycle guard for `rust-anything-24` from seventh to third. On 33 held-out questions, both settings scored 28 files and 23 passages for base and 31 files and 25 passages for code. On six fresh questions, both settings and models scored six files and five passages. The separate debug acceptance run recorded a reranked code-hybrid p95 of 35.63 ms against the preset 34.94 ms ceiling, so the default remains ordinary hybrid.
 
-Across both release binaries, 1,048 distinct binary/model/citation combinations resolved through the CLI to the original source lines. The local release receipt is `.work/benchmark/features-release.json`. The timings precede the batch encoder change below. On the final release build, all 210 query configurations retained their ordered top-five source locations and anchor outcomes.
+Across both release binaries, 1,048 distinct binary/model/citation combinations resolved through the CLI to the original source lines. The timings precede the batch encoder change below. On the final release build, all 210 query configurations retained their ordered top-five source locations and anchor outcomes.
 
-### Laravel's vector index on this corpus
+#### Laravel's vector index on this corpus
 
 Laravel Rust documents `table.vector_index("embedding")` for an existing vector column. We tested it on a disposable copy of the 6,011-passage code index. PostgreSQL selected HNSW for nearest-neighbor search. On 30 questions with three timed rounds, semantic p95 fell from 4.11 to 0.84 ms. The aggregate hit counts held at 24 files and 19 passages, although three questions returned a different ordered top five. Reranked hybrid passage hits fell from 22 to 21. Ten root- and kind-filtered searches returned only 12 of the 50 hits returned by exact search. Semlar therefore retains exact cosine search by default. This experiment used the default HNSW settings. [Laravel Rust schema guide](https://docs.rs/crate/laravel-rust/0.1.4/source/docs/schema.md) · [pgvector indexing and filtering](https://github.com/pgvector/pgvector#filtering)
 
-## Batch embedding throughput
+### Batch embedding throughput
 
 The control is the serial 0.2 release immediately before the batch change. The updated service uses the same scalar encoder for each row, distributing batches of eight or more across a shared Rayon pool. Laravel Search indexing and the HTTP endpoint share that encoder.
 
@@ -136,9 +150,9 @@ The control is the serial 0.2 release immediately before the batch change. The u
 
 A single local HTTP client posted deterministic source excerpts from the frozen corpus over a persistent loopback connection. The 256-text request contained 223,626 bytes of source text, with a median of 855 bytes per excerpt. Each measurement includes request transfer, encoding, response serialization and reading the full body. It excludes cold model loading, client-side float decoding and database writes. Each model ran in serial, parallel, parallel, serial order, with two warmup requests per size and format in each process and 20 measured requests per table cell across both processes.
 
-At 256 texts, the packed responses were 524,288 bytes for base and 262,144 bytes for code, down from 1,627,120 and 796,683 bytes of JSON. For both models at all three sizes, decoding the serial and parallel JSON to float32 produced byte-identical matrices to the packed responses. Raw samples, executable hashes and vector digests are in `.work/benchmark/embed-throughput.json`.
+At 256 texts, the packed responses were 524,288 bytes for base and 262,144 bytes for code, down from 1,627,120 and 796,683 bytes of JSON. For both models at all three sizes, decoding the serial and parallel JSON to float32 produced byte-identical matrices to the packed responses.
 
-## Fast embeddings for local apps
+### Fast embeddings for local apps
 
 We tested a documentation assistant with 24 questions and 24 passages from Semlar’s own guides. Each question had one expected passage. We froze the questions, passages and labels before encoding, then ranked passages by cosine similarity alone.
 
@@ -150,9 +164,9 @@ We tested a documentation assistant with 24 questions and 24 passages from Semla
 
 On an Apple M2 Max, the two Potion models ran through Semlar’s packed HTTP endpoint over a persistent loopback connection. BGE ran in a separate Python experiment with ONNX Runtime 1.23.2 on CPU, using the model’s retrieval prefix for queries and normalized CLS vectors. Its timing excludes HTTP. Each runtime used four compute threads. Timings cover document encoding after three warmups, with 15 measured requests per batch size. The batch of 256 cycles through the same 24 passages. BGE pads each batch to its longest input.
 
-Base remains the default. Potion Retrieval had comparable latency and one fewer first-place answer on this small, hand-labeled task. BGE gained two first-place answers over base at substantially higher CPU latency. These measurements cover short English documentation passages. The frozen corpus and per-query rankings are in `.work/benchmark/fast-embedding-trial/`. [BGE model and pooling instructions](https://huggingface.co/BAAI/bge-small-en-v1.5/tree/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a)
+Base remains the default. Potion Retrieval had comparable latency and one fewer first-place answer on this small, hand-labeled task. BGE gained two first-place answers over base at substantially higher CPU latency. These measurements cover short English documentation passages. [BGE model and pooling instructions](https://huggingface.co/BAAI/bge-small-en-v1.5/tree/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a)
 
-## Finding the line that caused a bug
+### Finding the line that caused a bug
 
 We searched committed Go sources from three pre-fix jskill revisions. Each comparison used the same index, base embedding model, query, and ten-result limit across all three modes. The benchmark checks the file, line range, and source text at the known cause. For the lock-wait case it scores the supporting test separately.
 
@@ -175,7 +189,7 @@ python3 scripts/diagnostic_bench.py --jskill /path/to/jskill \
   --database-url postgresql://localhost/semlar_diagnostic_bench
 ```
 
-## Winter 2026 CPU embedding comparison
+### Winter 2026 CPU embedding comparison
 
 **Retain Potion Code v2 for cited code retrieval.** On the 33 held-out questions, ordinary hybrid search returned the accepted file and source lines in the top five for 25 questions with Potion, 22 with Granite and 21 with Bekko. Granite recovered one passage Potion missed and lost four that Potion found. Bekko lost four and gained none. All citations resolved correctly.
 

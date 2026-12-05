@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Semlar 0.1 and Laravel Search on the frozen sibling sem corpus."""
+"""Measure frozen retrieval questions with the current Semlar binary or a baseline."""
 import argparse
 import hashlib
 import json
@@ -15,6 +15,7 @@ import math
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ("potion-base-32M", "potion-code-16M-v2")
 MODES = ("lexical", "semantic", "hybrid")
+CITATION_FIELDS = ("handle", "root", "path", "start_line", "end_line", "text")
 
 
 def execute(command, *, env=None, input_text=None):
@@ -27,14 +28,49 @@ def execute(command, *, env=None, input_text=None):
     return result.stdout
 
 
-def snapshot(manifest, corpus):
+def load_manifest(path):
+    manifest = json.loads(path.read_text())
+    for name in manifest["roots"]:
+        if not name or name in (".", "..") or "/" in name or "\\" in name:
+            raise RuntimeError(f"invalid frozen root name: {name!r}")
+    manifest["roots"] = {
+        name: str((path.resolve().parent / root).resolve())
+        for name, root in manifest["roots"].items()
+    }
+    return manifest
+
+
+def frozen_sources(manifest):
+    sources = {}
     for item in manifest["files"]:
         name, relative = item["path"].split("/", 1)
+        if name not in manifest["roots"] or Path(relative).is_absolute() or ".." in Path(relative).parts:
+            raise RuntimeError(f"invalid frozen source path: {item['path']}")
         source = Path(manifest["roots"][name]) / relative
         data = source.read_bytes()
         if hashlib.sha256(data).hexdigest() != item["sha256"]:
             raise RuntimeError(f"frozen source changed: {source}")
-        target = corpus / item["path"]
+        if item["path"] in sources:
+            raise RuntimeError(f"duplicate frozen source: {item['path']}")
+        sources[item["path"]] = data
+    for question in manifest["questions"]:
+        if not question["acceptable"]:
+            raise RuntimeError(f"question has no accepted source anchor: {question['id']}")
+        for anchor in question["acceptable"]:
+            if anchor["path"] not in sources:
+                raise RuntimeError(f"anchor is outside frozen sources: {anchor['path']}")
+            lines = sources[anchor["path"]].decode("utf-8").splitlines()
+            line = anchor["line"]
+            if not isinstance(line, int) or not 1 <= line <= len(lines):
+                raise RuntimeError(f"invalid anchor line: {anchor['path']}:{line}")
+            if "text" in anchor and lines[line - 1] != anchor["text"]:
+                raise RuntimeError(f"frozen anchor changed: {anchor['path']}:{line}")
+    return sources
+
+
+def snapshot(sources, corpus):
+    for relative, data in sources.items():
+        target = corpus / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
 
@@ -60,31 +96,41 @@ def latency_summary(microseconds):
     }
 
 
-def check_citation(binary, common, env, hit, corpus):
-    evidence = json.loads(execute([binary, "get", hit["handle"], *common, "--json"], env=env))
-    for field in ("handle", "path", "start_line", "end_line", "text"):
-        if evidence[field] != hit[field]:
-            raise RuntimeError(f"citation {hit['handle']} differs in {field}")
-    path = Path(hit["path"]).resolve()
-    path.relative_to(corpus.resolve())
-    lines = path.read_text().splitlines(keepends=True)
+def citation_source(hit, corpus, sources):
+    root = Path(hit["root"]).resolve()
+    root.relative_to(corpus.resolve())
+    path = (root / hit["path"]).resolve()
+    path.relative_to(root)
+    relative = str(path.relative_to(corpus.resolve()))
+    if relative not in sources:
+        raise RuntimeError(f"citation is outside frozen sources: {path}")
+    lines = sources[relative].decode("utf-8").splitlines(keepends=True)
     start, end = hit["start_line"], hit["end_line"]
     if start < 1 or end < start or end > len(lines):
         raise RuntimeError(f"citation range is outside {path}: {start}-{end}")
-    if hit["text"] not in "".join(lines[start - 1:end]):
+    if not hit["text"] or hit["text"] not in "".join(lines[start - 1:end]):
         raise RuntimeError(f"citation text differs from {path}: {start}-{end}")
+    return relative, str(root.relative_to(corpus.resolve()))
 
 
-def measure(args, manifest, directory, phase):
+def check_citation(binary, common, env, hit, corpus, sources):
+    evidence = json.loads(execute([binary, "get", hit["handle"], *common, "--json"], env=env))
+    for field in CITATION_FIELDS:
+        if evidence[field] != hit[field]:
+            raise RuntimeError(f"citation {hit['handle']} differs in {field}")
+    return citation_source(hit, corpus, sources)
+
+
+def measure(args, manifest, sources, directory, phase):
     corpus = directory.resolve() / "corpus"
-    snapshot(manifest, corpus)
+    snapshot(sources, corpus)
     roots = [corpus / name for name in manifest["roots"]]
     questions = manifest["questions"]
     queries = "".join(question["query"] + "\n" for question in questions)
     binary = args.baseline_binary if phase == "baseline" else args.binary
     binary = binary.resolve()
     engines = {}
-    checked = set()
+    checked = {}
     for model in MODELS:
         env = dict(os.environ)
         if phase == "baseline":
@@ -107,21 +153,31 @@ def measure(args, manifest, directory, phase):
                 raise RuntimeError(f"expected {expected} answers, received {len(answers)}")
             measured = answers[len(questions) * args.warmup_rounds:]
             samples = [int(answer["elapsed_us"]) for answer in measured]
-            rows = []
-            for position, (question, answer) in enumerate(zip(questions, measured)):
-                hits = answer["hits"]
-                if len(hits) > 5:
+            # Check every measured ranking, including later rounds, against the frozen bytes.
+            for answer in measured:
+                if len(answer["hits"]) > 5:
                     raise RuntimeError("search exceeded its five-result limit")
-                for hit in hits:
+                for hit in answer["hits"]:
                     key = (model, hit["handle"])
+                    identity = tuple(hit[field] for field in CITATION_FIELDS)
                     if key not in checked:
-                        check_citation(binary, common, env, hit, corpus)
-                        checked.add(key)
-                    hit["path"] = str(Path(hit["path"]).relative_to(corpus))
-                    hit["root"] = str(Path(hit["root"]).relative_to(corpus))
-                timings = [int(measured[round_number * len(questions) + position]["elapsed_us"])
-                           for round_number in range(args.rounds)]
+                        relative, root = check_citation(binary, common, env, hit, corpus, sources)
+                        checked[key] = identity
+                    else:
+                        if checked[key] != identity:
+                            raise RuntimeError(f"citation {hit['handle']} differs from its reopened evidence")
+                        relative, root = citation_source(hit, corpus, sources)
+                    hit["path"] = relative
+                    hit["root"] = root
+                    hit["citation_verified"] = True
+            rows = []
+            for position, question in enumerate(questions):
+                rounds = [measured[round_number * len(questions) + position]
+                          for round_number in range(args.rounds)]
+                timings = [int(answer["elapsed_us"]) for answer in rounds]
+                hits = rounds[0]["hits"]
                 rows.append({"question": question["id"], "hits": hits,
+                             "rounds": rounds,
                              "elapsed_us": timings, "latency": latency_summary(timings),
                              **score(question, hits)})
             summary = {metric: sum(row[metric] for row in rows)
@@ -142,7 +198,7 @@ def measure(args, manifest, directory, phase):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--manifest", type=Path, default=ROOT.parent / "sem/fixtures/retrieval/questions.json")
+    parser.add_argument("--manifest", type=Path, default=ROOT / "fixtures/retrieval/public.json")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/semlar")
     parser.add_argument("--baseline-binary", type=Path)
     parser.add_argument("--baseline-revision", default="")
@@ -164,7 +220,8 @@ def main():
         parser.error("--baseline-binary is required for the baseline phase")
     if "laravel" in phases and not args.database_url:
         parser.error("--database-url must name a dedicated, freshly migrated PostgreSQL database")
-    manifest = json.loads(args.manifest.read_text())
+    manifest = load_manifest(args.manifest)
+    sources = frozen_sources(manifest)
     digest = hashlib.sha256(args.manifest.read_bytes()).hexdigest()
     report = json.loads(args.out.read_text()) if args.out.exists() else {}
     if report and report["manifest_sha256"] != digest:
@@ -179,10 +236,10 @@ def main():
         key = args.label or phase
         if args.work_dir:
             args.work_dir.mkdir(parents=True, exist_ok=True)
-            report[key] = measure(args, manifest, args.work_dir, phase)
+            report[key] = measure(args, manifest, sources, args.work_dir, phase)
         else:
             with tempfile.TemporaryDirectory(prefix=f"semlar-benchmark-{phase}-") as temporary:
-                report[key] = measure(args, manifest, Path(temporary), phase)
+                report[key] = measure(args, manifest, sources, Path(temporary), phase)
         args.out.write_text(json.dumps(report, indent=2) + "\n")
 
 

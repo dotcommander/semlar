@@ -49,15 +49,17 @@ Call relationships come from syntax. If multiple declarations share a name, insp
 
 ## Review a patch
 
-`semlar-review` reads a unified diff from stdin. Index the working tree to retrieve enclosing declarations for matching changes. Save the exact diff when you need to reopen a patch citation later.
+`semlar review-context` reads a unified diff from stdin. Index the working tree to retrieve enclosing declarations for matching changes. If you stage a change after indexing, save the diff so you can reopen a patch citation against the original bytes. The example uses `jq` to select the first patch handle from the review JSON.
 
 ```sh
 git diff --cached > staged.patch
-semlar-review context --root "$PWD" --budget 1500 --json < staged.patch
-semlar-review get PATCH_HANDLE --patch staged.patch
+semlar review-context --root "$PWD" --budget 1500 --json < staged.patch > review.json
+if handle=$(jq -er '.patch_sources[0].handle // empty' review.json); then
+  semlar get "$handle" --patch staged.patch
+fi
 ```
 
-Each hunk reports coverage. `complete` means the index verifies the new-side lines and the output includes an enclosing declaration for every added line. When the diff differs from the index, a `patch1-` citation identifies the supplied patch bytes. `partial` means some evidence was returned. `unmatched` means none fit or could be verified. Incomplete coverage gives a nonzero exit status, including with `--json`. Existing scripts can still use `semlar review-context` and `semlar get HANDLE --patch FILE`.
+Each hunk reports coverage. `complete` means the index verifies the new-side lines and the output includes an enclosing declaration for every added line. When the diff differs from the index, a `patch1-` citation identifies the supplied patch bytes. `partial` means some evidence was returned. `unmatched` means none fit or could be verified. Incomplete coverage gives a nonzero exit status, including with `--json`. The optional `semlar-review` companion is available through the [Cargo install command](../README.md#set-up-once).
 
 ## Work with more than one project
 
