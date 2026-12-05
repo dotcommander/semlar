@@ -2,6 +2,7 @@
 mod find;
 mod function_context;
 mod lexical;
+mod local;
 mod question;
 
 use super::{QueryArgs, emit_json};

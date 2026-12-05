@@ -2,17 +2,20 @@
 
 **Fast local embeddings for your apps. Cited search for code and document collections.** Run one Semlar process and any app or script on your machine can turn text into vectors over HTTP. For code search, ask a question in your own words and jump to the lines that answer it.
 
-## Try code search
+## Install and ask your first question
 
-From the checkout you want to search, run:
+On Apple Silicon macOS, run these commands from the checkout you want to search.
 
 ```sh
+brew install dotcommander/tap/semlar
 semlar ask 'When do retries stop?'
 ```
 
-Open the path and line range on the first line. The matching source excerpt follows. Before setup, Semlar searches the current directory with ripgrep (`rg`). Once you index a checkout, the same command searches its index from any directory inside it.
+Open the path and line range on the first line. The matching source excerpt follows. Local questions work offline with the Semlar executable alone. Once you index a checkout, the same command searches its index from any directory inside it.
 
 ### Search with a regex
+
+Regex search requires ripgrep. On macOS, run `brew install ripgrep`.
 
 ```sh
 semlar find 'retry|backoff'
@@ -20,27 +23,25 @@ semlar find 'retry|backoff'
 
 Add `--ask 'When do retries stop?'` to rank the matching excerpts against a question.
 
-## Install Semlar on Apple Silicon macOS
+## Download the Apple Silicon executable
 
-Download the [v0.7.0 archive](https://github.com/dotcommander/semlar/releases/download/v0.7.0/semlar-0.7.0-macos-aarch64.tar.gz) and its [SHA-256 checksum](https://github.com/dotcommander/semlar/releases/download/v0.7.0/SHA256SUMS). These commands verify the download and install the executable:
+Download the [v0.8.0 archive](https://github.com/dotcommander/semlar/releases/download/v0.8.0/semlar-0.8.0-macos-aarch64.tar.gz) and its [SHA-256 checksum](https://github.com/dotcommander/semlar/releases/download/v0.8.0/SHA256SUMS). These commands verify the download and install the executable:
 
 ```sh
 (
   set -e
   cd "$(mktemp -d)"
-  release=https://github.com/dotcommander/semlar/releases/download/v0.7.0
-  curl -fLO "$release/semlar-0.7.0-macos-aarch64.tar.gz"
+  release=https://github.com/dotcommander/semlar/releases/download/v0.8.0
+  curl -fLO "$release/semlar-0.8.0-macos-aarch64.tar.gz"
   curl -fLO "$release/SHA256SUMS"
   shasum -a 256 -c SHA256SUMS
-  tar -xzf semlar-0.7.0-macos-aarch64.tar.gz
+  tar -xzf semlar-0.8.0-macos-aarch64.tar.gz
   mkdir -p "$HOME/.local/bin"
-  install -m 755 semlar-0.7.0-macos-aarch64/semlar "$HOME/.local/bin/semlar"
+  install -m 755 semlar-0.8.0-macos-aarch64/semlar "$HOME/.local/bin/semlar"
 )
 export PATH="$HOME/.local/bin:$PATH"
 semlar --version
 ```
-
-Run `brew install ripgrep` if you need the `rg` command for local search.
 
 ## Get embeddings for your app
 

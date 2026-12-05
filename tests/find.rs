@@ -129,3 +129,32 @@ fn question_only_covers_distinct_concepts_without_models_or_database() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn local_questions_preserve_source_bytes_and_only_charge_matching_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let unrelated = vec![b'x'; 8 << 20];
+    fs::write(root.join("unrelated.txt"), &unrelated)?;
+    for n in 1..9 {
+        fs::hard_link(
+            root.join("unrelated.txt"),
+            root.join(format!("unrelated{n}.txt")),
+        )?;
+    }
+    let source = b"outside\r\none\r\ntwo\r\nNeEdLe\r\nfour\r\nNEEDLE\r\nsix\r\nseven";
+    fs::write(root.join("z.txt"), source)?;
+    fs::write(root.join(".gitignore"), "ignored.txt\n")?;
+    fs::write(root.join("ignored.txt"), b"needle")?;
+    fs::write(root.join(".hidden.txt"), b"needle")?;
+    let output = find(root)
+        .args(["--ask", "needle"])
+        .env("PATH", dir.path())
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        [b"z.txt:2-8\n".as_slice(), &source[9..]].concat()
+    );
+    Ok(())
+}

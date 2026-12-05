@@ -1,6 +1,6 @@
 [package]
 name = "semlar"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Serve local text embeddings and retrieve cited passages from code and documents"
@@ -28,6 +28,7 @@ rust-stemmers = "1.2.0"
 blake3 = "1"
 sha2 = "0.11"
 ignore = "0.4"
+regex = "1"
 rayon = "1"
 laravel-rust = { path = "vendor/laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres", "search"] }
 tree-sitter = "0.25"

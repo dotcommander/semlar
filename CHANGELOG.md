@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.8.0
+
+- Install on Apple Silicon macOS with `brew install dotcommander/tap/semlar`.
+- Ask local questions offline with `semlar ask` or `semlar find --ask`. The executable matches question terms directly and preserves the cited source bytes. Regex searches still use ripgrep.
+
 ## 0.7.0
 
 - Ask one question before or after indexing with `semlar ask 'When do retries stop?'`. Open the reported path and line range from the directory where you ran the command.

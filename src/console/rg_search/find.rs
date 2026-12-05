@@ -35,7 +35,11 @@ async fn find(
             hit.start_line,
             hit.end_line
         )?;
-        writeln!(out, "{}", hit.text.trim_end_matches(['\r', '\n']))?;
+        if question.is_some() {
+            out.write_all(hit.text.as_bytes())?;
+        } else {
+            writeln!(out, "{}", hit.text.trim_end_matches(['\r', '\n']))?;
+        }
     } else {
         writeln!(out, "No matches.")?;
     }
@@ -48,28 +52,11 @@ pub(super) fn top_match(
     question: Option<&question::Query>,
 ) -> Result<Option<Block>> {
     let root = std::env::current_dir()?.canonicalize()?;
-    let mut events = Events::default();
-    let mut paths = Vec::new();
-    let mut path_bytes = 0;
-    for entry in store::source_walker(&root, false, |_| true).build() {
-        let entry = entry?;
-        if !entry.file_type().is_some_and(|kind| kind.is_file())
-            || !passages::supported(entry.path())
-        {
-            continue;
-        }
-        let path = entry.path().strip_prefix(&root)?;
-        // Bound argv even in large checkouts. All batches share the JSON input limits.
-        path_bytes += path.as_os_str().len() + 1;
-        if path_bytes > 12_000 && !paths.is_empty() {
-            grep(&root, pattern, question, &paths, &mut events)?;
-            paths.clear();
-            path_bytes = path.as_os_str().len() + 1;
-        }
-        paths.push(path.to_owned());
-    }
-    grep(&root, pattern, question, &paths, &mut events)?;
-    let mut hits = load_blocks(&root, events.supplied, true)?;
+    let mut hits = match (pattern, question) {
+        (Some(regex), _) => regex_blocks(&root, regex)?,
+        (None, Some(parsed)) => super::local::blocks(&root, parsed)?,
+        _ => bail!("provide a pattern or question"),
+    };
     rank(&mut hits, query, Ranking::Lexical, false, None)?;
     if let Some(question) = question {
         // Distinct concepts dominate the existing lexical tie breaker. Repeated
@@ -90,26 +77,36 @@ pub(super) fn top_match(
     Ok(hits.into_iter().next())
 }
 
-fn grep(
-    root: &Path,
-    pattern: Option<&str>,
-    question: Option<&question::Query>,
-    paths: &[PathBuf],
-    events: &mut Events,
-) -> Result<()> {
+fn regex_blocks(root: &Path, pattern: &str) -> Result<Vec<Block>> {
+    let mut events = Events::default();
+    let mut paths = Vec::new();
+    let mut path_bytes = 0;
+    for entry in store::source_walker(root, false, |_| true).build() {
+        let entry = entry?;
+        if !entry.file_type().is_some_and(|kind| kind.is_file())
+            || !passages::supported(entry.path())
+        {
+            continue;
+        }
+        let path = entry.path().strip_prefix(root)?;
+        // Bound argv even in large checkouts. All batches share the JSON input limits.
+        path_bytes += path.as_os_str().len() + 1;
+        if path_bytes > 12_000 && !paths.is_empty() {
+            grep(root, pattern, &paths, &mut events)?;
+            paths.clear();
+            path_bytes = path.as_os_str().len() + 1;
+        }
+        paths.push(path.to_owned());
+    }
+    grep(root, pattern, &paths, &mut events)?;
+    load_blocks(root, events.supplied, true)
+}
+
+fn grep(root: &Path, pattern: &str, paths: &[PathBuf], events: &mut Events) -> Result<()> {
     let mut command = Command::new("rg");
     command
         .current_dir(root)
-        .args(["--no-config", "--json", "-C", "2"]);
-    if let Some(pattern) = pattern {
-        command.args(["-e", pattern]);
-    } else if let Some(question) = question {
-        command.args(["--fixed-strings", "--ignore-case"]);
-        for candidate in question.candidates() {
-            command.args(["-e", candidate]);
-        }
-    }
-    command.arg("--");
+        .args(["--no-config", "--json", "-C", "2", "-e", pattern, "--"]);
     if paths.is_empty() {
         // Validate the regex against empty stdin even when no files are eligible.
         command.arg("-");
@@ -120,7 +117,13 @@ fn grep(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
-        .context("could not start rg; install ripgrep and make sure rg is on PATH")?;
+        .with_context(|| {
+            if cfg!(target_os = "macos") {
+                "Regex search requires ripgrep. Run brew install ripgrep and ensure rg is on PATH."
+            } else {
+                "Regex search requires ripgrep. Please install ripgrep and ensure rg is on PATH."
+            }
+        })?;
     let output = child.stdout.take().expect("piped ripgrep stdout");
     let result = read_events(output, root, root, events);
     if result.is_err() {

@@ -27,7 +27,7 @@ Usage: semlar [COMMAND] [OPTIONS]
   semlar ask 'When do retries stop?'
 
   Open the path and line range on the first line of the result.
-  Local search uses ripgrep (rg). Once you index the checkout, ask uses its index.
+  Local questions work offline. Once you index the checkout, ask uses its index.
 
 {heading}Index this checkout{heading:#}
   semlar index .
@@ -35,6 +35,7 @@ Usage: semlar [COMMAND] [OPTIONS]
   Then run the same question again.
 
 {heading}Search with a regex{heading:#}
+  Requires ripgrep. On macOS, run brew install ripgrep.
   semlar find 'retry|backoff'
 
 {heading}Get embeddings for an app{heading:#}

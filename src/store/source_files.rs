@@ -55,13 +55,12 @@ mod platform {
             Ok(())
         }
 
-        pub fn read_limited(
+        pub fn open_file(
             &self,
             relative: &Path,
             admitted: &Metadata,
             walked_inode: Option<u64>,
-            limit: u64,
-        ) -> io::Result<Vec<u8>> {
+        ) -> io::Result<std::fs::File> {
             let mut directory = self.directory.try_clone()?;
             let mut components = relative.components().peekable();
             while let Some(component) = components.next() {
@@ -91,7 +90,7 @@ mod platform {
                         "indexed source was replaced during discovery",
                     ));
                 }
-                return super::read_bytes(file, limit);
+                return Ok(file);
             }
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -159,13 +158,12 @@ mod platform {
             Ok(())
         }
 
-        pub fn read_limited(
+        pub fn open_file(
             &self,
             relative: &Path,
             admitted: &Metadata,
             _walked_inode: Option<u64>,
-            limit: u64,
-        ) -> io::Result<Vec<u8>> {
+        ) -> io::Result<std::fs::File> {
             let mut directory = self.directory.try_clone()?;
             let mut components = relative.components().peekable();
             while let Some(component) = components.next() {
@@ -194,7 +192,7 @@ mod platform {
                         "indexed source was replaced during discovery",
                     ));
                 }
-                return super::read_bytes(file, limit);
+                return Ok(file.into_std());
             }
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -205,6 +203,18 @@ mod platform {
 }
 
 pub(crate) use platform::SourceRoot;
+
+impl SourceRoot {
+    pub fn read_limited(
+        &self,
+        relative: &Path,
+        admitted: &Metadata,
+        walked_inode: Option<u64>,
+        limit: u64,
+    ) -> io::Result<Vec<u8>> {
+        read_bytes(self.open_file(relative, admitted, walked_inode)?, limit)
+    }
+}
 
 fn read_bytes(file: impl io::Read, limit: u64) -> io::Result<Vec<u8>> {
     use io::Read;
