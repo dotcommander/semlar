@@ -11,7 +11,7 @@ Install on an Apple Silicon Mac.
 brew install dotcommander/tap/semlar
 ```
 
-[Other ways to install](docs/setup.md#install-a-release-archive)
+[Build from source](docs/setup.md#build-from-source)
 
 <a id="search-a-whole-project"></a>
 

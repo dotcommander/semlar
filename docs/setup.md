@@ -1,47 +1,13 @@
 # Set up Semlar
 
-## Install a release archive
+## Install with Homebrew
 
-On Linux x86_64 or arm64, or for a manual Apple Silicon install, run this block. It selects the archive for your machine and verifies its entry in the release's shared checksum file. The Linux build baseline is Debian 12 (glibc 2.36).
+On Apple Silicon macOS, Homebrew builds Semlar from source:
 
 ```sh
-(
-  set -eu
-  case "$(uname -s)-$(uname -m)" in
-    Darwin-arm64)  target=macos-aarch64 ;;
-    Linux-x86_64)  target=linux-x86_64 ;;
-    Linux-aarch64) target=linux-aarch64 ;;
-    *) echo "Unsupported platform" >&2; exit 1 ;;
-  esac
-  stage=$(mktemp -d)
-  trap 'rm -rf "$stage"' EXIT
-  repo=https://github.com/dotcommander/semlar
-  latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest")
-  tag=${latest#"$repo/releases/tag/"}
-  if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-    echo "Could not resolve the latest Semlar release tag" >&2
-    exit 1
-  fi
-  release=$repo/releases/download/$tag
-  name=semlar-${tag#v}-$target
-  cd "$stage"
-  curl -fLO "$release/$name.tar.gz"
-  curl -fLO "$release/SHA256SUMS"
-  awk -v file="$name.tar.gz" '$2 == file {print; n++} END {exit n != 1}' SHA256SUMS > selected.sha256
-  if [ "$target" = macos-aarch64 ]; then
-    shasum -a 256 -c selected.sha256
-  else
-    sha256sum -c selected.sha256
-  fi
-  tar -xzf "$name.tar.gz"
-  mkdir -p "$HOME/.local/bin"
-  install -m 755 "$name/semlar" "$HOME/.local/bin/semlar"
-)
-export PATH="$HOME/.local/bin:$PATH"
+brew install dotcommander/tap/semlar
 semlar --version
 ```
-
-For future shells, add the `export PATH` line to `~/.zshrc` for zsh or `~/.bashrc` for Bash.
 
 ## Build from source
 
@@ -58,20 +24,7 @@ The optional standalone review helper has a separate source install.
 cargo install --locked --path . --bin semlar-review
 ```
 
-With the release archive, use the built-in `semlar review-context` and `semlar get --patch` commands. [Review commands](commands.md)
-
-## Build release archives
-
-Run packaging from the checkout you intend to distribute. Check that `git rev-parse HEAD` matches the intended release commit and that `git status --porcelain` is empty. The packager builds the files in the working tree.
-
-On a supported macOS or Linux platform, `scripts/package-release` builds the native archive. To build both Linux targets on Debian 12, use Docker with a running daemon and Buildx. The host also needs Python 3.11 or later and Cargo. If the target architecture differs from the builder's host, the builder needs emulation for that platform. Docker Desktop provides it. On other builders, configure QEMU with binfmt support or use a native builder for each architecture.
-
-```sh
-scripts/package-release --docker --target linux-x86_64
-scripts/package-release --docker --target linux-aarch64
-```
-
-Both modes write to `target/packages/` by default, under Cargo's target directory. Pass `--output-dir /path/to/packages` to choose another directory. Existing archives are protected. Use a different output directory for repeat builds on the same builder to reuse its per-architecture caches.
+The main `semlar` binary also includes `semlar review-context` and `semlar get --patch`. [Review commands](commands.md)
 
 ## Prepare the model
 
