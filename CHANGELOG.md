@@ -1,5 +1,12 @@
 # Release notes
 
+## 0.10.0
+
+- Use `semlar list` to find commands and `semlar config` to keep settings across shell sessions. Use `semlar watch` to keep a registered root current as files change.
+- Search Python and Markdown with structural context. Indexed search tracks root freshness and uses tighter byte limits for review context.
+- Register local Model2Vec assets for embeddings. The API documents model selection, readiness, and truncation behavior.
+- See [service setup](docs/services.md) for launchd, systemd, and Docker configurations.
+
 ## 0.9.0
 
 - **Upgrade:** Bare `semlar` now prints the quick guide and exits successfully. Change server startup commands, launchd jobs and systemd services to `semlar serve`.

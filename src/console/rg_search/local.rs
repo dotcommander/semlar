@@ -15,7 +15,7 @@ struct Budget {
     windows: usize,
 }
 
-pub(super) fn blocks(root: &Path, query: &Query) -> Result<Vec<Block>> {
+pub(super) fn blocks(root: &Path, query: &Query, directory: Option<&Path>) -> Result<Vec<Block>> {
     let literals = query.candidates().map(regex::escape).collect::<Vec<_>>();
     let matcher = RegexBuilder::new(&literals.join("|"))
         .case_insensitive(true)
@@ -23,15 +23,26 @@ pub(super) fn blocks(root: &Path, query: &Query) -> Result<Vec<Block>> {
     let held = store::source_files::SourceRoot::open(root)?;
     let mut budget = Budget::default();
     let mut blocks = Vec::new();
-    for entry in store::source_walker(root, false, |_| true).build() {
+    let selected = directory.map(Path::to_owned);
+    for entry in store::source_walker(root, false, move |path| {
+        selected
+            .as_ref()
+            .is_none_or(|directory| path.starts_with(directory) || directory.starts_with(path))
+    })
+    .build()
+    {
         let entry = entry?;
         if !entry.file_type().is_some_and(|kind| kind.is_file())
             || !passages::supported(entry.path())
+            || directory.is_some_and(|directory| !entry.path().starts_with(directory))
         {
             continue;
         }
         let path = entry.path().strip_prefix(root)?;
         let metadata = entry.metadata()?;
+        if !passages::admitted_size(entry.path(), metadata.len()) {
+            continue;
+        }
         #[cfg(unix)]
         let inode = entry.ino();
         #[cfg(not(unix))]

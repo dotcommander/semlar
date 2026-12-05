@@ -602,3 +602,133 @@ fn related_candidates_across_batches_keep_order_reasons_and_omission_counts() ->
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn indented_replacement_runs_keep_indexed_evidence_with_current_and_legacy_offsets() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("indentation")?;
+    let cases = [
+        ("one_two.rs", "fn work() {}", "    fn work() {\n    }"),
+        ("two_one.rs", "fn work() {\n}", "    fn work() {}"),
+        ("two_two.rs", "fn work() {\n}", "    fn work() {\n    }"),
+        ("one_one.rs", "fn f() {}", "    fn f() {}"),
+    ];
+    for (name, _, new) in cases {
+        fs::write(
+            root.join(name),
+            format!("struct Item;\nimpl Item {{\n{new}\n}}\n"),
+        )?;
+    }
+    fixture.index(BASE, &[&root])?;
+    for legacy in [false, true] {
+        if legacy {
+            fixture.sql("UPDATE base_passages SET start_byte=NULL,end_byte=NULL")?;
+        }
+        for (name, old, new) in cases {
+            let old_lines: Vec<_> = old.lines().collect();
+            let new_lines: Vec<_> = new.lines().collect();
+            let removed = old_lines
+                .iter()
+                .map(|line| format!("-{line}\n"))
+                .collect::<String>();
+            let added = new_lines
+                .iter()
+                .map(|line| format!("+{line}\n"))
+                .collect::<String>();
+            let patch = format!(
+                "--- a/{name}\n+++ b/{name}\n@@ -3,{} +3,{} @@\n{removed}{added}",
+                old_lines.len(),
+                new_lines.len()
+            );
+            let result = review(&fixture, &patch, Some(&root), 12000)?;
+            assert_eq!(result["status"], "complete", "legacy={legacy}: {result}");
+            assert!(!array(&result["hunks"][0], "index_handles").is_empty());
+            let output = fixture.output(
+                BASE,
+                &[
+                    "review",
+                    "--json",
+                    "--root",
+                    root.to_str().unwrap(),
+                    "--budget-bytes",
+                    "64000",
+                ],
+                &patch,
+            )?;
+            ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let result: Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(
+                result["index_evidence"]["status"], "complete",
+                "legacy={legacy}: {result}"
+            );
+            assert!(!array(&result["index_evidence"]["hunks"][0], "index_handles").is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn replacement_indentation_does_not_absorb_removed_preceding_code() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("preceding")?;
+    fs::write(root.join("work.rs"), "    fn work() {}\n")?;
+    fs::write(root.join("shared.rs"), "    fn first() {} fn second() {}\n")?;
+    fixture.index(BASE, &[&root])?;
+    for legacy in [false, true] {
+        if legacy {
+            fixture.sql("UPDATE base_passages SET start_byte=NULL,end_byte=NULL")?;
+        }
+        let shared = "--- a/shared.rs\n+++ b/shared.rs\n@@ -1,2 +1 @@\n-fn first() {}\n-fn second() {}\n+    fn first() {} fn second() {}\n";
+        let result = review(&fixture, shared, Some(&root), 4000)?;
+        assert_eq!(result["status"], "partial", "{result}");
+        assert!(array(&result["hunks"][0], "index_handles").is_empty());
+        for old in [
+            "    fn other() {} fn work() {}",
+            "    preceding(); fn work() {}",
+            "    preceding();\nfn work() {}",
+        ] {
+            let removed = old
+                .lines()
+                .map(|line| format!("-{line}\n"))
+                .collect::<String>();
+            let patch = format!(
+                "--- a/work.rs\n+++ b/work.rs\n@@ -1,{} +1 @@\n{removed}+    fn work() {{}}\n",
+                old.lines().count()
+            );
+            let result = review(&fixture, &patch, Some(&root), 4000)?;
+            assert_eq!(result["status"], "partial", "legacy={legacy}: {result}");
+            assert!(array(&result["hunks"][0], "index_handles").is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn review_commands_reconstruct_hash_verified_evidence_without_worktree_file() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("reconstruction")?;
+    let path = root.join("work.rs");
+    fs::write(&path, "fn work() {}\n")?;
+    fixture.index(BASE, &[&root])?;
+    fs::remove_file(&path)?;
+    let patch = "--- a/work.rs\n+++ b/work.rs\n@@ -1 +1 @@\n-fn work() { old(); }\n+fn work() {}\n";
+    assert_eq!(
+        review(&fixture, patch, Some(&root), 4000)?["status"],
+        "complete"
+    );
+    let result: Value = serde_json::from_str(&fixture.success(
+        BASE,
+        &["review", "--json", "--root", root.to_str().unwrap()],
+        patch,
+    )?)?;
+    assert_eq!(result["index_evidence"]["status"], "complete");
+    assert!(!array(&result, "sources").is_empty());
+    Ok(())
+}

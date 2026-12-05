@@ -1,10 +1,14 @@
 //! Application console workflows registered by Laravel.
 mod ask;
+mod catalog;
 mod cluster;
+pub(crate) mod config;
+pub(crate) mod freshness;
 mod impact;
 mod index_setup;
 pub(crate) mod model;
 mod rg_search;
+pub(crate) mod watch;
 use crate::{PassageKind, Ranking, SearchIndex, SearchOptions, services::Encoder, store};
 use anyhow::{Context, Result};
 use laravel::{
@@ -13,25 +17,96 @@ use laravel::{
 };
 use std::{
     io::{self, IsTerminal, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
-/// List Semlar commands.
-#[command("list")]
-async fn list() -> laravel::Result<()> {
-    let catalog = laravel::console::commands();
-    let mut commands: Vec<_> = catalog
-        .get_subcommands()
-        .filter(|cmd| !cmd.is_hide_set() && !cmd.get_name().contains(':'))
-        .collect();
-    commands.sort_by_key(|cmd| cmd.get_name());
-    let mut out = io::stdout().lock();
-    writeln!(out, "Semlar {} commands\n", env!("CARGO_PKG_VERSION"))?;
-    for cmd in commands {
-        let about = cmd.get_about().cloned().unwrap_or_default();
-        writeln!(out, "  {:15} {about}", cmd.get_name())?;
+#[derive(clap::Args)]
+struct ScopeFlags {
+    /// Search all registered roots for the selected model.
+    #[arg(long, conflicts_with_all = ["root", "refresh"])]
+    all_roots: bool,
+    /// Fail when the current directory has no registered ancestor.
+    #[arg(long)]
+    strict_root: bool,
+    /// Refresh this root from disk before querying its committed index.
+    #[arg(long)]
+    refresh: bool,
+}
+
+struct QueryScope {
+    scope: crate::registered_root::ResolvedScope,
+    refreshed: Option<freshness::Refreshed>,
+}
+
+impl ScopeFlags {
+    async fn prepare(
+        &self,
+        encoder: &Encoder,
+        root: Option<&Path>,
+        dir: Option<&str>,
+    ) -> laravel::Result<QueryScope> {
+        self.prepare_model(encoder.indexed_name()?, Some(encoder), root, dir)
+            .await
     }
-    Ok(())
+
+    async fn prepare_model(
+        &self,
+        model: &str,
+        encoder: Option<&Encoder>,
+        root: Option<&Path>,
+        dir: Option<&str>,
+    ) -> laravel::Result<QueryScope> {
+        let scope =
+            crate::registered_root::resolve_scope(model, root, self.all_roots, self.strict_root)
+                .await?;
+        let root = scope.path().and_then(Path::to_str);
+        SearchOptions {
+            root,
+            dir,
+            ..Default::default()
+        }
+        .relative_directory()?;
+        let refreshed = if self.refresh {
+            crate::require!(
+                root.is_some(),
+                "refresh requires a registered root; run semlar index . first or pass --root PATH"
+            );
+            Some(
+                freshness::refresh(encoder.context("refresh requires a model encoder")?, root)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        Ok(QueryScope { scope, refreshed })
+    }
+}
+
+impl QueryScope {
+    fn json(&self, result: &impl serde::Serialize) -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct Response<'a, T> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            refreshed: Option<&'a freshness::Refreshed>,
+            #[serde(flatten)]
+            result: &'a T,
+        }
+        emit_json(&crate::registered_root::Scoped {
+            scope: self.scope.name(),
+            result: Response {
+                refreshed: self.refreshed.as_ref(),
+                result,
+            },
+        })
+    }
+
+    fn emit(&self, result: &(impl serde::Serialize + std::fmt::Display), json: bool) -> Result<()> {
+        if json {
+            self.json(result)
+        } else {
+            emit(result, false)
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -48,8 +123,8 @@ struct QueryArgs {
     /// Restrict the search to this project directory.
     #[arg(long)]
     root: Option<String>,
-    /// Search a subdirectory of --root in the index.
-    #[arg(long, value_name = "DIR", requires = "root")]
+    /// Search a relative subdirectory of the selected root.
+    #[arg(long, value_name = "DIR", conflicts_with = "all_roots")]
     dir: Option<String>,
     /// Enable or disable passage reranking in hybrid mode.
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
@@ -136,7 +211,7 @@ async fn index(
         );
         if stats.skipped_files > 0 {
             println!(
-                "Skipped {} {} containing invalid UTF-8 or NUL bytes.",
+                "Skipped {} {} with invalid UTF-8, NUL bytes, or oversized structured data.",
                 stats.skipped_files,
                 if stats.skipped_files == 1 {
                     "file"
@@ -157,8 +232,31 @@ async fn status(
     /// Print machine-readable JSON.
     #[arg(long)]
     json: bool,
+    /// Compare eligible files on disk with indexed source hashes.
+    #[arg(long)]
+    check_freshness: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
+    if check_freshness {
+        let result =
+            crate::registered_root::check_freshness(encoder.indexed_name()?, &root).await?;
+        if json {
+            emit_json(&result)?;
+        } else {
+            println!(
+                "{}: fresh={}, added={}, changed={}, deleted={}",
+                root.display(),
+                result.fresh,
+                result.new_files,
+                result.changed_files,
+                result.deleted_files
+            );
+            for path in &result.sample_paths {
+                println!("  {path}");
+            }
+        }
+        return Ok(());
+    }
     let status = crate::registered_root::status(encoder.indexed_name()?, &root).await?;
     if json {
         emit_json(&status)?;
@@ -218,20 +316,18 @@ async fn search(
     #[arg(long, requires = "json")]
     stdin: bool,
     /// Read matches from an rg --json file. Use - for a pipe. --root defaults to . in this mode.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["stdin", "kinds", "rerank", "dir"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["stdin", "kinds", "rerank", "dir", "all_roots", "strict_root", "refresh"])]
     rg_json: Option<PathBuf>,
-    /// With --rg-json, show the Rust function around a hit (up to 2,048 bytes of expansion).
+    /// With --rg-json, show the enclosing function around a hit (up to 2,048 bytes of expansion).
     #[arg(long, requires = "rg_json")]
     function_context: bool,
     /// Show the ranking evidence for each hit.
     #[arg(long)]
     explain: bool,
-    /// Search every indexed root, including when inside an indexed checkout.
-    #[arg(long, conflicts_with_all = ["root", "rg_json"])]
-    all_roots: bool,
+    #[command(flatten)] scope_flags: ScopeFlags,
     #[command(flatten)] args: QueryArgs,
-    encoder: Inject<Encoder>,
     console: &mut Console,
+    app: &laravel::Application,
 ) -> laravel::Result<()> {
     if let Some(input) = rg_json {
         rg_search::run(
@@ -240,24 +336,33 @@ async fn search(
             &args,
             function_context,
             explain,
-            &encoder,
         )
         .await?;
         return Ok(());
     }
-    let model = encoder.indexed_name()?;
+    let selected_model = &app.config().section::<crate::config::ModelSettings>().name;
+    let model = SearchIndex::new(selected_model)?;
+    let encoder = if args.mode == Ranking::Lexical && !scope_flags.refresh {
+        None
+    } else {
+        Some(laravel::resolve::<Encoder>().await?)
+    };
     let mut args = args;
     let interactive = !stdin
         && !args.json
         && !console.no_interaction
         && io::stdin().is_terminal()
         && io::stdout().is_terminal();
-    if interactive && args.root.is_none() && !all_roots {
-        args.root = crate::registered_root::nearest_ancestor(model, &std::env::current_dir()?)
-            .await?
-            .map(|root| root.to_string_lossy().into_owned());
-    }
-    let index = SearchIndex::new(model)?;
+    let scope = scope_flags
+        .prepare_model(
+            selected_model,
+            encoder.as_deref(),
+            args.root.as_deref().map(Path::new),
+            args.dir.as_deref(),
+        )
+        .await?;
+    args.root = scope.scope.path().and_then(Path::to_str).map(str::to_owned);
+    let index = model;
     if stdin {
         loop {
             let mut line = String::new();
@@ -268,7 +373,7 @@ async fn search(
             let result = index
                 .search_with_options(query, args.limit, args.mode, args.options(explain))
                 .await?;
-            emit_json(&result)?;
+            scope.json(&result)?;
         }
     } else {
         let result = index
@@ -280,7 +385,7 @@ async fn search(
             )
             .await?;
         if args.json {
-            emit_json(&result)?;
+            scope.json(&result)?;
         } else {
             let mut out = io::stdout().lock();
             if interactive {
@@ -317,28 +422,47 @@ async fn search(
     Ok(())
 }
 
-/// Collect cited passages that fit a token budget.
+/// Collect cited passages that fit a token or UTF-8 byte budget.
 #[command("context")]
 async fn context(
     /// Question or keywords to search for.
     query: String,
-    #[arg(long, default_value_t = 2000)] budget: usize,
+    /// Maximum WordPiece tokens (defaults to 2000).
+    #[arg(long, conflicts_with = "budget_bytes")]
+    budget: Option<usize>,
+    /// Maximum UTF-8 bytes, including citation headers and separators.
+    #[arg(long)]
+    budget_bytes: Option<usize>,
+    #[command(flatten)] scope_flags: ScopeFlags,
     #[command(flatten)] args: QueryArgs,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
-    let model = encoder.load_indexed().await?;
-    let result = SearchIndex::new(model.name())?
-        .context_with_options(
+    let mut args = args;
+    let scope = scope_flags
+        .prepare(
+            &encoder,
+            args.root.as_deref().map(Path::new),
+            args.dir.as_deref(),
+        )
+        .await?;
+    args.root = scope.scope.path().and_then(Path::to_str).map(str::to_owned);
+    let tokenizer = if budget_bytes.is_none() {
+        Some(encoder.load_indexed().await?)
+    } else {
+        None
+    };
+    let result = SearchIndex::new(encoder.indexed_name()?)?
+        .context_with_budget(
             &query,
-            budget,
+            budget_bytes.or(budget).unwrap_or(2000),
             args.limit,
             args.mode,
             args.options(false),
-            &model,
+            tokenizer.as_deref(),
         )
         .await?;
     if args.json {
-        emit_json(&result)?;
+        scope.json(&result)?;
     } else {
         print!("{}", result.context);
     }
@@ -365,7 +489,23 @@ async fn get(
         return crate::review_client::get_patch(&handle, patch.as_deref(), context_lines, json);
     }
     crate::require!(patch.is_none(), "--patch requires a patch1 citation");
-    let result = crate::evidence::get(encoder.indexed_name()?, &handle, context_lines).await?;
+    let model = encoder.indexed_name()?;
+    let result = match crate::evidence::get(model, &handle, context_lines).await {
+        Ok(result) => result,
+        Err(error) => {
+            if context_lines > 0
+                && let Some(recovery) =
+                    crate::evidence::citation_recovery(model, &handle, &error).await?
+            {
+                if json {
+                    emit_json(&recovery)?;
+                } else {
+                    crate::fail!("{recovery}");
+                }
+            }
+            return Err(error);
+        }
+    };
     if json {
         emit_json(&result)?;
     } else {
@@ -410,6 +550,13 @@ async fn outline(
                 declaration.signature,
                 declaration.handle
             )?;
+            if declaration.ambiguous_symbol {
+                writeln!(
+                    out,
+                    "    [ambiguous across {} definitions; run semlar impact {}]",
+                    declaration.ambiguous_definition_count, declaration.handle
+                )?;
+            }
             for test in declaration.tests {
                 writeln!(
                     out,
@@ -427,6 +574,7 @@ async fn outline(
 async fn refs(
     /// Exact text to look for in indexed passages.
     literal: String,
+    #[command(flatten)] scope_flags: ScopeFlags,
     #[arg(long)] root: Option<PathBuf>,
     #[arg(long, default_value_t = 25)] limit: usize,
     /// Print machine-readable JSON.
@@ -434,8 +582,9 @@ async fn refs(
     json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
-    emit(
-        &crate::refs::refs_in_root(encoder.indexed_name()?, &literal, limit, root.as_deref())
+    let scope = scope_flags.prepare(&encoder, root.as_deref(), None).await?;
+    scope.emit(
+        &crate::refs::refs_in_root(encoder.indexed_name()?, &literal, limit, scope.scope.path())
             .await?,
         json,
     )?;
@@ -469,6 +618,7 @@ async fn trace(
     /// Match a terminal name or exact written target instead of reading a diagnostic.
     #[arg(long, conflicts_with = "diagnostic")]
     call: Option<String>,
+    #[command(flatten)] scope_flags: ScopeFlags,
     #[arg(long)] root: Option<PathBuf>,
     #[arg(long, default_value_t = 3)] limit: usize,
     /// Print machine-readable JSON.
@@ -476,20 +626,26 @@ async fn trace(
     json: bool,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
+    let scope = scope_flags.prepare(&encoder, root.as_deref(), None).await?;
     if let Some(target) = call {
         let result =
-            crate::call_sites::lookup(encoder.indexed_name()?, &target, limit, root.as_deref())
+            crate::call_sites::lookup(encoder.indexed_name()?, &target, limit, scope.scope.path())
                 .await?;
-        emit(&result, json)?;
+        scope.emit(&result, json)?;
         return Ok(());
     }
     let diagnostic = match diagnostic {
         Some(text) => text,
         None => diagnostic_tail()?,
     };
-    emit(
-        &crate::trace::trace_in_root(encoder.indexed_name()?, &diagnostic, limit, root.as_deref())
-            .await?,
+    scope.emit(
+        &crate::trace::trace_in_root(
+            encoder.indexed_name()?,
+            &diagnostic,
+            limit,
+            scope.scope.path(),
+        )
+        .await?,
         json,
     )?;
     Ok(())
@@ -511,6 +667,9 @@ async fn review(
     /// Measure the context budget in tokens using the local tokenizer.
     #[arg(long, conflicts_with = "budget_bytes")]
     budget: Option<usize>,
+    /// Refresh the registered checkout before indexed enrichment.
+    #[arg(long)]
+    refresh: bool,
     /// Print machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -522,6 +681,7 @@ async fn review(
         budget_bytes,
         budget,
         json,
+        refresh,
         &encoder,
     )
     .await

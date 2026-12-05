@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 
 use crate::{
     MAX_BATCH, PassageKind, Ranking, SearchIndex, SearchOptions,
+    registered_root::Scoped,
     retrieval::{ContextResult, SearchResult},
+    search_model::Role,
     services::Encoder,
 };
 
@@ -12,6 +14,7 @@ mod openai;
 
 pub fn root(route: &mut Router) {
     route.get("/health", health);
+    route.get("/ready", ready);
     route.get("/v1/models", openai::models);
     route.post("/v1/embeddings", openai::embeddings);
 }
@@ -45,7 +48,27 @@ async fn status(
 }
 
 async fn health(encoder: Inject<Encoder>) -> Json<Value> {
-    Json(json!({ "status": "ok", "model": encoder.name(), "dim": encoder.dimensions() }))
+    Json(json!({
+        "status": "ok", "model": encoder.name(), "dim": encoder.dimensions().await,
+        "load_state": encoder.load_state().await
+    }))
+}
+
+async fn ready(encoder: Inject<Encoder>) -> laravel::Result<Response> {
+    match encoder.load().await {
+        Ok(model) => Ok(Json(json!({
+            "status": "ready", "model": model.name(), "dim": model.dimensions(),
+            "load_state": "ready"
+        }))
+        .into_response()
+        .with_header("x-semlar-model-identity", model.identity().to_owned())),
+        Err(error) => Ok(Json(json!({
+            "status": "unavailable", "model": encoder.name(),
+            "load_state": encoder.load_state().await,
+            "message": format!("{} {error}", unavailable_model(encoder.name()))
+        }))
+        .with_status(503)),
+    }
 }
 
 #[derive(Deserialize, laravel::validation::Validate)]
@@ -63,6 +86,7 @@ struct Embeddings {
     dim: usize,
     count: usize,
     embeddings: Vec<Vec<f32>>,
+    truncated_indices: Vec<usize>,
 }
 
 fn validate_texts(texts: &[String]) -> std::result::Result<(), &'static str> {
@@ -93,7 +117,13 @@ async fn embed(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Re
     }
     let packed = format == "f32le";
     with_embedding_model(&encoder, request.model.as_deref(), move |model| {
-        let embeddings = model.embed_batch(&request.texts)?;
+        let role = if kind == "query" {
+            Role::Query
+        } else {
+            Role::Document
+        };
+        let encoded = model.encode_batch(&request.texts, role)?;
+        let embeddings = encoded.vectors;
         let dim = embeddings[0].len();
         let count = embeddings.len();
         if packed {
@@ -106,7 +136,11 @@ async fn embed(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Re
                 .with_header("x-semlar-model", model.name())
                 .with_header("x-semlar-kind", kind)
                 .with_header("x-semlar-dim", dim.to_string())
-                .with_header("x-semlar-count", count.to_string()));
+                .with_header("x-semlar-count", count.to_string())
+                .with_header(
+                    "x-semlar-truncated-indices",
+                    serde_json::to_string(&encoded.truncated_indices)?,
+                ));
         }
         Ok(Json(Embeddings {
             model: model.name().to_owned(),
@@ -114,6 +148,7 @@ async fn embed(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Re
             count,
             kind,
             embeddings,
+            truncated_indices: encoded.truncated_indices,
         })
         .into_response())
     })
@@ -142,10 +177,11 @@ async fn rank(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Res
         laravel::abort!(422, message);
     }
     with_embedding_model(&encoder, request.model.as_deref(), move |model| {
-        let query = model.embed(&request.query)?;
-        let passages = model.embed_batch(&request.texts)?;
-        let mut results = Vec::with_capacity(passages.len());
-        for (index, passage) in passages.into_iter().enumerate() {
+        let query_batch = model.encode_batch(&[request.query], Role::Query)?;
+        let query = &query_batch.vectors[0];
+        let passages = model.encode_batch(&request.texts, Role::Document)?;
+        let mut results = Vec::with_capacity(passages.vectors.len());
+        for (index, passage) in passages.vectors.into_iter().enumerate() {
             let score: f64 = query
                 .iter()
                 .zip(passage)
@@ -155,7 +191,14 @@ async fn rank(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Res
             results.push(RankedPassage { index, score });
         }
         results.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
-        Ok(Json(json!({"model": model.name(), "results": results})).into_response())
+        let mut response = json!({"model": model.name(), "results": results});
+        if !query_batch.truncated_indices.is_empty() {
+            response["query_truncated"] = json!(true);
+        }
+        if !passages.truncated_indices.is_empty() {
+            response["truncated_indices"] = json!(passages.truncated_indices);
+        }
+        Ok(Json(response).into_response())
     })
     .await
 }
@@ -165,44 +208,59 @@ async fn with_embedding_model(
     requested: Option<&str>,
     run: impl FnOnce(&crate::SearchModel) -> anyhow::Result<Response> + Send + 'static,
 ) -> laravel::Result<Response> {
-    let selected = match encoder.embedding_kind(requested) {
+    let selected = match encoder.embedding_name(requested).await {
         Ok(kind) => kind,
         Err(err) => laravel::abort!(422, err.to_string()),
     };
-    let model = match encoder.load_kind(selected).await {
+    let model = match encoder.load_named(&selected).await {
         Ok(model) => model,
         Err(err) => {
             laravel::report(err);
-            return Ok(Json(json!({"message": unavailable_model(selected)})).with_status(503));
+            return Ok(Json(json!({"message": unavailable_model(&selected)})).with_status(503));
         }
     };
     let identity = model.identity().to_owned();
-    let response = tokio::task::spawn_blocking(move || run(&model)).await??;
+    let response = tokio::task::spawn_blocking(move || run(&model))
+        .await?
+        .map_err(|error| {
+            if error.is::<crate::passages::ChunkResponseTooLarge>() {
+                laravel::Error::new(413, error)
+            } else if error.is::<crate::passages::TokenBudgetTooSmall>() {
+                laravel::Error::new(422, error)
+            } else {
+                error.into()
+            }
+        })?;
     Ok(response.with_header("x-semlar-model-identity", identity))
 }
 
-fn unavailable_model(kind: crate::search_model::ModelKind) -> String {
-    format!(
-        "Cannot load {}. Run semlar model install --model {} and retry. For a custom default model directory, set SEMLAR_MODEL_DIR.",
-        kind.name(),
-        kind.name()
-    )
+fn unavailable_model(name: &str) -> String {
+    if crate::search_model::ModelKind::parse(name).is_ok() {
+        format!(
+            "Cannot load {name}. Run semlar model install --model {name} and retry. For a custom default model directory, set SEMLAR_MODEL_DIR."
+        )
+    } else {
+        format!(
+            "Cannot load {name}. Repair its assets or run semlar model register {name} --source DIR with valid Model2Vec assets and retry."
+        )
+    }
 }
 
 #[derive(Deserialize)]
 struct ChunkRequest {
     text: String,
+    model: Option<String>,
     path: Option<std::path::PathBuf>,
     max_tokens: Option<usize>,
 }
 
 #[derive(Serialize)]
 struct ChunkResponse {
-    model: &'static str,
+    model: String,
     chunks: Vec<crate::passages::Passage>,
 }
 
-async fn chunk(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Json<ChunkResponse>> {
+async fn chunk(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Response> {
     // Preserve the original document bytes for offsets, including outer whitespace.
     let input: ChunkRequest = serde_json::from_slice(request.content().or_abort(400)?)
         .map_err(|error| laravel::Error::new(if error.is_data() { 422 } else { 400 }, error))?;
@@ -210,35 +268,32 @@ async fn chunk(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Js
     if max_tokens == 0 {
         laravel::abort!(422, "max_tokens must be positive");
     }
-    let envelope_bytes = serde_json::to_vec(&ChunkResponse {
-        model: encoder.name(),
-        chunks: Vec::new(),
-    })?
-    .len();
-    let model = encoder.load().await?;
-    let chunks = tokio::task::spawn_blocking(move || {
+    let requested = input.model.clone();
+    with_embedding_model(&encoder, requested.as_deref(), move |model| {
+        let name = model.name().to_owned();
+        let envelope_bytes = serde_json::to_vec(&ChunkResponse {
+            model: name.clone(),
+            chunks: Vec::new(),
+        })?
+        .len();
         let path = input
             .path
             .as_deref()
             .unwrap_or(std::path::Path::new("document.txt"));
-        crate::passages::extract_for_response(path, &input.text, max_tokens, envelope_bytes, &|s| {
-            model.tokens(s)
+        let chunks = crate::passages::extract_for_response(
+            path,
+            &input.text,
+            max_tokens,
+            envelope_bytes,
+            &|text| model.tokens(text),
+        )?;
+        Ok(Json(ChunkResponse {
+            model: name,
+            chunks,
         })
+        .into_response())
     })
-    .await?
-    .map_err(|error| {
-        if error.is::<crate::passages::ChunkResponseTooLarge>() {
-            laravel::Error::new(413, error)
-        } else if error.is::<crate::passages::TokenBudgetTooSmall>() {
-            laravel::Error::new(422, error)
-        } else {
-            error.into()
-        }
-    })?;
-    Ok(Json(ChunkResponse {
-        model: encoder.name(),
-        chunks,
-    }))
+    .await
 }
 
 #[derive(Deserialize)]
@@ -257,8 +312,10 @@ struct QueryRequest {
     rerank: Option<bool>,
     #[serde(default)]
     explain: bool,
-    #[serde(default = "default_budget")]
-    budget: usize,
+    #[serde(default)]
+    budget: Option<usize>,
+    #[serde(default)]
+    budget_bytes: Option<usize>,
 }
 
 fn default_limit() -> usize {
@@ -305,6 +362,17 @@ impl QueryRequest {
         Ok(())
     }
 
+    fn scoped<T>(&self, result: T) -> Scoped<T> {
+        Scoped {
+            scope: if self.root.is_some() {
+                "explicit_root"
+            } else {
+                "all_roots"
+            },
+            result,
+        }
+    }
+
     fn options(&self, explain: bool) -> SearchOptions<'_> {
         SearchOptions {
             kinds: &self.kinds,
@@ -316,7 +384,10 @@ impl QueryRequest {
     }
 }
 
-async fn search(encoder: Inject<Encoder>, request: Request) -> laravel::Result<Json<SearchResult>> {
+async fn search(
+    encoder: Inject<Encoder>,
+    request: Request,
+) -> laravel::Result<Json<Scoped<SearchResult>>> {
     let query = QueryRequest::from_request(&request)?;
     let result = SearchIndex::new(encoder.indexed_name()?)?
         .search_with_options(
@@ -326,24 +397,34 @@ async fn search(encoder: Inject<Encoder>, request: Request) -> laravel::Result<J
             query.options(query.explain),
         )
         .await?;
-    Ok(Json(result))
+    Ok(Json(query.scoped(result)))
 }
 
 async fn context(
     encoder: Inject<Encoder>,
     request: Request,
-) -> laravel::Result<Json<ContextResult>> {
+) -> laravel::Result<Json<Scoped<ContextResult>>> {
     let query = QueryRequest::from_request(&request)?;
-    let model = encoder.load_indexed().await?;
-    let result = SearchIndex::new(model.name())?
-        .context_with_options(
+    if query.budget.is_some() && query.budget_bytes.is_some() {
+        laravel::abort!(422, "budget and budget_bytes are mutually exclusive");
+    }
+    let model = if query.budget_bytes.is_some() {
+        None
+    } else {
+        Some(encoder.load_indexed().await?)
+    };
+    let result = SearchIndex::new(encoder.indexed_name()?)?
+        .context_with_budget(
             &query.query,
-            query.budget,
+            query
+                .budget_bytes
+                .or(query.budget)
+                .unwrap_or_else(default_budget),
             query.limit,
             query.mode,
             query.options(false),
-            &model,
+            model.as_deref(),
         )
         .await?;
-    Ok(Json(result))
+    Ok(Json(query.scoped(result)))
 }

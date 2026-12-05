@@ -9,9 +9,14 @@ use std::{
 const PATCH: &str = "diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1 @@\n+fn café() {}\ndiff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\n--- a/gone.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-fn gone() {}\n";
 
 fn offline(args: &[&str], patch: &str) -> Result<std::process::Output> {
+    offline_model(args, patch, common::BASE)
+}
+
+fn offline_model(args: &[&str], patch: &str, model: &str) -> Result<std::process::Output> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_semlar"))
         .arg("review")
         .args(args)
+        .env("SEMLAR_MODEL", model)
         .env("DATABASE_URL", "postgres://localhost:1/unavailable")
         .env("SEMLAR_MODEL_DIR", "/missing-semlar-patch-review-assets")
         .stdin(Stdio::piped())
@@ -38,6 +43,7 @@ fn offline_review_cites_additions_deletions_and_accounts_for_full_rendering() ->
         result["context"].as_str().unwrap().len()
     );
     assert!(result["used_tokens"].is_null());
+    assert_eq!(result.get("tokenizer"), Some(&Value::Null));
     let sources = result["patch_sources"].as_array().unwrap();
     assert_eq!(sources.len(), 2);
     for source in sources {
@@ -278,6 +284,22 @@ fn indexed_review_keeps_patch_coverage_independent_of_stale_or_unindexed_edits()
     std::fs::write(root.join("job.rs"), "stale working file\n")?;
     assert_eq!(run(patch)?["change_coverage"], "complete");
     assert_eq!(run(PATCH)?["change_coverage"], "complete");
+    let token_review: Value = serde_json::from_str(&fixture.success(
+        common::BASE,
+        &[
+            "review",
+            "--root",
+            root.to_str().unwrap(),
+            "--budget",
+            "4000",
+            "--json",
+        ],
+        patch,
+    )?)?;
+    assert_eq!(
+        token_review["tokenizer"],
+        format!("{}/wordpiece", common::BASE)
+    );
     let legacy = fixture.output(
         common::BASE,
         &[
@@ -367,5 +389,158 @@ fn review_root_selection_and_enrichment_failures_preserve_supplied_patch() -> Re
             .unwrap()
             .contains("indexed enrichment failed")
     );
+    Ok(())
+}
+
+#[test]
+fn explicit_refresh_reports_an_unavailable_index() -> Result<()> {
+    let output = offline(&["--refresh", "--json"], PATCH)?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("explicit refresh failed"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned model assets"]
+fn patch_tokenizer_matches_indexed_base_accounting_for_mixed_text() -> Result<()> {
+    let directory = app::search_model_dir(common::BASE)?;
+    let model = app::SearchModel::load(common::BASE, &directory)?;
+    // Patch-only budgeting must remain usable after removing embedding weights.
+    let temporary = tempfile::tempdir()?;
+    std::fs::copy(
+        directory.join("tokenizer.json"),
+        temporary.path().join("tokenizer.json"),
+    )?;
+    let patch = "--- a/café.rs\n+++ b/café.rs\n@@ -1 +1 @@\n-old\n+fn café() { let İ = \"naïve 中文 [MASK]\"; }\n";
+    let raw = tokenizers::Tokenizer::from_file(directory.join("tokenizer.json"))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let accounting = model2vec_rs::ReviewTokenizer::new(&raw, true)?;
+    assert_eq!(accounting.tokens(patch)?, model.tokens(patch)?);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_semlar"))
+        .args(["review", "--json", "--budget", "4000"])
+        .env("DATABASE_URL", "postgres://localhost:1/unavailable")
+        .env("SEMLAR_MODEL", common::BASE)
+        .env("SEMLAR_MODEL_DIR", temporary.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(patch.as_bytes())?;
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        result["used_tokens"],
+        model.tokens(result["context"].as_str().unwrap())?
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned model assets"]
+fn optional_review_inspection_is_bounded_and_reports_lower_bound() -> Result<()> {
+    let fixture = common::Fixture::new()?;
+    let root = fixture.root("bounded")?;
+    std::fs::write(root.join("job.rs"), "fn job() { let value = 2; }\n")?;
+    for i in 0..1100 {
+        std::fs::write(
+            root.join(format!("mention{i:04}.rs")),
+            format!("fn mention{i}() {{ let job = 1; }}\n"),
+        )?;
+    }
+    std::fs::write(root.join("z_caller.rs"), "fn caller() { job(); }\n")?;
+    fixture.index(common::BASE, &[&root])?;
+    let result: Value = serde_json::from_str(&fixture.success(common::BASE,
+        &["review", "--root", root.to_str().unwrap(), "--json"],
+        "--- a/job.rs\n+++ b/job.rs\n@@ -1 +1 @@\n-fn job() { let value = 1; }\n+fn job() { let value = 2; }\n")?)?;
+    assert_eq!(result["index_evidence"]["optional_rows_inspected"], 1024);
+    assert_eq!(
+        result["index_evidence"]["omitted_sources_is_lower_bound"],
+        true
+    );
+    assert_eq!(result["change_coverage"], "complete");
+    assert!(
+        result["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| source["path"].as_str().unwrap().ends_with("z_caller.rs"))
+    );
+    assert!(
+        !result["index_evidence"]["hunks"][0]["index_handles"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn byte_review_preserves_patch_with_an_unavailable_model_id() -> Result<()> {
+    let output = offline_model(&["--json"], PATCH, "formerly-registered-model")?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result["change_coverage"], "complete");
+    assert_eq!(result["patch_sources"].as_array().unwrap().len(), 2);
+    assert!(
+        !offline_model(&["--refresh", "--json"], PATCH, "formerly-registered-model")?
+            .status
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned tokenizer assets"]
+fn registered_patch_tokenizer_resolves_without_embedding_weights() -> Result<()> {
+    let directory = app::search_model_dir(common::BASE)?;
+    let temporary = tempfile::tempdir()?;
+    let assets = temporary.path().join("assets");
+    std::fs::create_dir(&assets)?;
+    std::fs::copy(
+        directory.join("tokenizer.json"),
+        assets.join("tokenizer.json"),
+    )?;
+    let registry = temporary.path().join("sem-rs/models/.registered");
+    std::fs::create_dir_all(&registry)?;
+    std::fs::write(
+        registry.join("tokenizer-only.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "id": "tokenizer-only", "dimensions": 1024, "token_limit": null,
+            "identity": "fixture", "query_prefix": "", "document_prefix": "",
+            "asset_digest": "fixture", "directory": assets,
+        }))?,
+    )?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_semlar"))
+        .args(["review", "--json", "--budget", "4000"])
+        .env("DATABASE_URL", "postgres://localhost:1/unavailable")
+        .env("SEMLAR_MODEL", "tokenizer-only")
+        .env("XDG_DATA_HOME", temporary.path())
+        .env_remove("SEMLAR_MODEL_DIR")
+        .env_remove("SEMLAR_CONFIG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(PATCH.as_bytes())?;
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result["change_coverage"], "complete");
+    assert_eq!(result["tokenizer"], "tokenizer-only/wordpiece");
+    assert!(result["used_tokens"].as_u64().unwrap() > 0);
+    assert!(!assets.join("model.safetensors").exists());
     Ok(())
 }

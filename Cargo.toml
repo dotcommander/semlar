@@ -1,6 +1,6 @@
 [package]
 name = "semlar"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Serve local text embeddings and retrieve cited passages from code and documents"
@@ -27,8 +27,9 @@ base64 = "0.22"
 blake3 = "1"
 sha2 = "0.11"
 ignore = "0.4"
-regex = "1"
 rayon = "1"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
 laravel-rust = { path = "vendor/laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres", "search"] }
 tree-sitter = "0.25"
 tree-sitter-rust = "0.24"
@@ -36,12 +37,15 @@ tree-sitter-go = "0.25"
 tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.25"
 tree-sitter-php = "0.24"
+tree-sitter-python = "0.25"
+notify = "8"
+toml = "0.8"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 model2vec-rs = { path = "vendor/model2vec-rs", version = "=0.5.1", default-features = false, features = ["onig", "local-only"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 unicode-general-category = "1"
 tempfile = "3"
 tokenizers = { version = "0.21.4", default-features = false, features = ["onig"] }

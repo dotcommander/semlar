@@ -1,14 +1,15 @@
 use std::{
-    fs,
     io::{self, IsTerminal, Write},
-    path::{Path, PathBuf},
-    process::Command,
+    path::PathBuf,
 };
 
 use anyhow::{Context, Result, ensure};
 use laravel::console::{clap, command};
 
 use crate::search_model::ModelKind;
+
+mod installer;
+use installer::install;
 
 /// Serve local embeddings and the indexed search API.
 #[derive(clap::Parser)]
@@ -20,6 +21,9 @@ pub(crate) struct Serve {
     /// Port to listen on.
     #[arg(long, value_name = "PORT")]
     port: Option<u16>,
+    /// Load the default model before accepting requests. Exit if it cannot load.
+    #[arg(long)]
+    preload: bool,
 }
 
 #[command(long_running)]
@@ -30,7 +34,16 @@ impl Serve {
         console: &mut laravel::console::Console,
         encoder: laravel::container::Inject<crate::services::Encoder>,
     ) -> laravel::Result<()> {
-        prepare_server_model(&encoder, !console.no_interaction)?;
+        let selected = encoder.clone();
+        let interaction = !console.no_interaction;
+        tokio::task::spawn_blocking(move || {
+            crate::search_model::validate_embedding_id(selected.name())?;
+            prepare_server_model(&selected, interaction)
+        })
+        .await??;
+        if self.preload {
+            encoder.load().await?;
+        }
         let host = self
             .host
             .unwrap_or_else(|| app.config().server.host.clone());
@@ -43,7 +56,7 @@ impl Serve {
 fn report_missing_assets(encoder: &crate::services::Encoder) -> Result<bool> {
     let directory = match encoder.directory() {
         Some(directory) => directory.to_owned(),
-        None => crate::search_model_dir(encoder.name())?,
+        None => crate::search_model::embedding_model_dir(encoder.name())?,
     };
     let missing: Vec<_> = ["config.json", "tokenizer.json", "model.safetensors"]
         .into_iter()
@@ -62,11 +75,27 @@ fn report_missing_assets(encoder: &crate::services::Encoder) -> Result<bool> {
 }
 
 fn prepare_server_model(encoder: &crate::services::Encoder, interaction: bool) -> Result<()> {
-    if !report_missing_assets(encoder)? {
-        return Ok(());
+    match report_missing_assets(encoder) {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(error) if ModelKind::parse(encoder.name()).is_err() => {
+            eprintln!(
+                "Model {}: {error:#}. Repair with: semlar model register {} --source DIR",
+                encoder.name(),
+                encoder.name()
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error),
     }
     if encoder.directory().is_some() {
         eprintln!("Correct SEMLAR_MODEL_DIR or unset it to use the standard installation.");
+    } else if ModelKind::parse(encoder.name()).is_err() {
+        eprintln!(
+            "Register repaired assets with: semlar model register {} --source DIR",
+            encoder.name()
+        );
+        return Ok(());
     } else if confirm("Install now?", interaction)? {
         return install(ModelKind::parse(encoder.name())?, None, None);
     }
@@ -124,6 +153,16 @@ pub(crate) struct Model {
 
 #[derive(clap::Subcommand)]
 enum Action {
+    /// Register local Model2Vec assets with optional role prefixes.
+    Register {
+        id: String,
+        #[arg(long, value_name = "DIR")]
+        source: PathBuf,
+        #[arg(long, default_value = "")]
+        query_prefix: String,
+        #[arg(long, default_value = "")]
+        document_prefix: String,
+    },
     /// Install verified assets from local files or a pinned download.
     Install {
         /// Model to prepare.
@@ -141,46 +180,40 @@ enum Action {
 #[command]
 impl Model {
     async fn handle(self) -> laravel::Result<()> {
-        let Action::Install {
-            model,
-            source,
-            directory,
-        } = self.action;
-        install(
-            ModelKind::parse(&model)?,
-            source.as_deref(),
-            directory.as_deref(),
-        )?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            match self.action {
+                Action::Install {
+                    model,
+                    source,
+                    directory,
+                } => {
+                    install(
+                        ModelKind::parse(&model)?,
+                        source.as_deref(),
+                        directory.as_deref(),
+                    )?;
+                }
+                Action::Register {
+                    id,
+                    source,
+                    query_prefix,
+                    document_prefix,
+                } => {
+                    let model = crate::search_model::register_model(
+                        &id,
+                        &source,
+                        &query_prefix,
+                        &document_prefix,
+                    )?;
+                    println!(
+                        "{}  {} dimensions\n{}",
+                        model.id, model.dimensions, model.identity
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await??;
         Ok(())
     }
-}
-
-fn install(model: ModelKind, source: Option<&Path>, directory: Option<&Path>) -> Result<()> {
-    let bundle = tempfile::tempdir()?;
-    let script = bundle.path().join("setup-model");
-    fs::write(&script, include_bytes!("../../scripts/setup-model"))?;
-    let checksums = bundle.path().join("checksums");
-    fs::create_dir(&checksums)?;
-    let manifest: &[u8] = match model {
-        ModelKind::Base => include_bytes!("../../scripts/checksums/potion-base-32M.sha256"),
-        ModelKind::Code => include_bytes!("../../scripts/checksums/potion-code-16M-v2.sha256"),
-        ModelKind::Retrieval => {
-            include_bytes!("../../scripts/checksums/potion-retrieval-32M.sha256")
-        }
-    };
-    fs::write(checksums.join(format!("{}.sha256", model.name())), manifest)?;
-
-    let mut python = Command::new("python3");
-    python.arg(script).args(["--model", model.name()]);
-    if let Some(dir) = source {
-        python.arg("--source").arg(dir);
-    }
-    if let Some(dir) = directory {
-        python.arg("--directory").arg(dir);
-    }
-    let status = python
-        .status()
-        .context("starting python3 for model installation")?;
-    ensure!(status.success(), "model installer exited with {status}");
-    Ok(())
 }

@@ -131,13 +131,18 @@ def measure(args, manifest, sources, directory, phase):
     binary = binary.resolve()
     engines = {}
     checked = {}
+    config = tempfile.NamedTemporaryFile(prefix="benchmark-config-", suffix=".toml", dir=directory)
     for model in MODELS:
         env = dict(os.environ)
+        env["SEMLAR_CONFIG"] = config.name
+        env["SEMLAR_SCOPE"] = "all"
+        env.pop("SEMLAR_MODEL_DIR", None)
         if phase == "baseline":
             common = ["--db", directory / f"{model}.sqlite", "--model", model]
         else:
             common = []
-            env.update(DATABASE_URL=args.database_url, SEMLAR_MODEL=model)
+            env.update(DATABASE_URL=args.database_url,
+                       SEMLAR_DATABASE_URL=args.database_url, SEMLAR_MODEL=model)
             if args.model_root:
                 env["SEMLAR_MODEL_DIR"] = str(args.model_root / model)
         started = time.perf_counter()

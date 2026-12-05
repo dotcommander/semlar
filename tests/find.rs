@@ -131,6 +131,78 @@ fn question_only_covers_distinct_concepts_without_models_or_database() -> Result
 }
 
 #[test]
+fn structured_find_is_scoped_and_preserves_exact_ranges() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(
+        root.join("src/a.rs"),
+        "fn ordered_batch() {\n    println!(\"ordered_batch\");\n}\n",
+    )?;
+    fs::write(root.join("outside.rs"), "fn ordered_batch() {}\n")?;
+    let output = find(root)
+        .args([
+            "ordered_batch",
+            "--json",
+            "--limit",
+            "3",
+            "--dir",
+            "src",
+            "--explain",
+        ])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(value["source"], "worktree");
+    let hits = value["hits"].as_array().unwrap();
+    assert!(!hits.is_empty() && hits.len() <= 3);
+    for hit in hits {
+        let path = hit["path"].as_str().unwrap();
+        assert!(path.starts_with("src/"), "{path}");
+        let bytes = fs::read(root.join(path))?;
+        let start = hit["start_byte"].as_u64().unwrap() as usize;
+        let end = hit["end_byte"].as_u64().unwrap() as usize;
+        assert_eq!(&bytes[start..end], hit["text"].as_str().unwrap().as_bytes());
+        assert!(hit["explanation"]["lexical"].is_number());
+    }
+    let output = find(root).args(["absent_symbol", "--json"]).output()?;
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(value["hits"], serde_json::json!([]));
+    for dir in ["../", "/tmp", ""] {
+        let output = find(root).args(["ordered_batch", "--dir", dir]).output()?;
+        assert!(!output.status.success(), "{output:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn question_search_and_ask_work_without_ripgrep() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("worker.rs"),
+        "fn retry_batch() {\n    if attempts >= max_attempts {\n        break;\n    }\n}\n",
+    )?;
+    for args in [
+        vec!["find", "--ask", "When do retries stop?", "--json"],
+        vec!["ask", "When do retries stop?"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_semlar"))
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("PATH", root.join("missing-bin"))
+            .env("SEMLAR_CONFIG", root.join("missing.toml"))
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8(output.stdout)?.contains("max_attempts"));
+    }
+    Ok(())
+}
+
+#[test]
 fn local_questions_preserve_source_bytes_and_only_charge_matching_files() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -156,5 +228,72 @@ fn local_questions_preserve_source_bytes_and_only_charge_matching_files() -> Res
         output.stdout,
         [b"z.txt:2-8\n".as_slice(), &source[9..]].concat()
     );
+    Ok(())
+}
+
+#[test]
+fn explicit_root_resolves_paths_in_the_ripgrep_process_directory() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("project");
+    let unrelated = fixture.path().join("elsewhere");
+    fs::create_dir_all(root.join("child"))?;
+    fs::create_dir(&unrelated)?;
+    fs::write(root.join("same.rs"), "fn needle() { target_excerpt(); }\n")?;
+    fs::write(
+        unrelated.join("same.rs"),
+        "fn needle() { wrong_excerpt(); }\n",
+    )?;
+    for cwd in [&root, &root.join("child"), &unrelated] {
+        let output = find(cwd)
+            .arg("needle")
+            .arg("--root")
+            .arg(&root)
+            .arg("--json")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(value["hits"][0]["path"], "same.rs");
+        assert_eq!(
+            value["hits"][0]["text"],
+            "fn needle() { target_excerpt(); }\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn local_find_and_ask_tolerate_unknown_environment_and_saved_models() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    fs::write(
+        root.join("worker.rs"),
+        "fn retry_batch() { stop_retry(); }\n",
+    )?;
+    let config = root.join("settings.toml");
+    fs::write(&config, "model = 'removed-registration'\n")?;
+    for args in [
+        vec!["find", "retry", "--json"],
+        vec!["find", "--ask", "retry", "--json"],
+        vec!["ask", "retry"],
+    ] {
+        for environment_model in [None, Some("unregistered-model")] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_semlar"));
+            command
+                .current_dir(root)
+                .args(&args)
+                .env("SEMLAR_CONFIG", &config)
+                .env(
+                    "SEMLAR_DATABASE_URL",
+                    "postgresql://127.0.0.1:1/unavailable_model_fixture",
+                )
+                .env_remove("SEMLAR_MODEL");
+            if let Some(model) = environment_model {
+                command.env("SEMLAR_MODEL", model);
+            }
+            let output = command.output()?;
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            assert!(String::from_utf8(output.stdout)?.contains("stop_retry"));
+        }
+    }
     Ok(())
 }

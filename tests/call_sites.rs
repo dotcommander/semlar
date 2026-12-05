@@ -62,12 +62,22 @@ fn two_receivers_cite_exact_bytes_and_survive_working_file_removal() -> Result<(
     fs::write(&path, SOURCE)?;
     fixture.index(BASE, &[&root])?;
     let bare = calls(&fixture, "dispatchJob", &root)?;
+    assert_eq!(bare["resolution"], "syntactic_name");
+    assert_eq!(bare["match_kind"], "terminal_name");
+    assert!(
+        bare["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("not type-resolved")
+    );
     assert_eq!(array(&bare, "hits").len(), 2);
     for (i, target) in ["queue.dispatchJob", "worker.dispatchJob"]
         .iter()
         .enumerate()
     {
         let qualified = calls(&fixture, target, &root)?;
+        assert_eq!(qualified["resolution"], "syntactic_name");
+        assert_eq!(qualified["match_kind"], "qualified_target");
         assert_eq!(array(&qualified, "hits"), &[bare["hits"][i].clone()]);
         let hit = &qualified["hits"][0];
         assert_eq!(hit["target"], *target);
@@ -75,7 +85,10 @@ fn two_receivers_cite_exact_bytes_and_survive_working_file_removal() -> Result<(
         assert_eq!(hit["start_byte"], SOURCE.find(target).unwrap());
         verify(&fixture, hit, SOURCE)?;
     }
-    assert!(array(&calls(&fixture, "DispatchJob", &root)?, "hits").is_empty());
+    let empty = calls(&fixture, "DispatchJob", &root)?;
+    assert!(array(&empty, "hits").is_empty());
+    assert_eq!(empty["resolution"], "syntactic_name");
+    assert_eq!(empty["match_kind"], "terminal_name");
     let rendered = fixture.success(
         BASE,
         &["trace", "--call", "queue.dispatchJob"],
@@ -233,5 +246,27 @@ fn structural_grammars_resolve_written_targets_through_the_cli() -> Result<()> {
         assert_eq!(hit["declaration"]["name"], "deliver");
         verify(&fixture, hit, source)?;
     }
+    let php = calls(&fixture, "$queue->run", &root)?;
+    assert_eq!(php["match_kind"], "qualified_target");
+    assert_eq!(array(&php, "hits").len(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned base model"]
+fn scoped_call_targets_report_qualified_matching() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("qualified")?;
+    let source = "fn deliver() { queue::run(); other::run(); }\n";
+    fs::write(root.join("deliver.rs"), source)?;
+    fixture.index(BASE, &[&root])?;
+    let bare = calls(&fixture, "run", &root)?;
+    assert_eq!(bare["resolution"], "syntactic_name");
+    assert_eq!(bare["match_kind"], "terminal_name");
+    assert_eq!(array(&bare, "hits").len(), 2);
+    let qualified = calls(&fixture, "queue::run", &root)?;
+    assert_eq!(qualified["match_kind"], "qualified_target");
+    assert_eq!(array(&qualified, "hits").len(), 1);
+    verify(&fixture, &qualified["hits"][0], source)?;
     Ok(())
 }

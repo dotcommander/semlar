@@ -101,9 +101,40 @@ enum CodeLanguage {
     Tsx,
     JavaScript,
     Php,
+    Python,
 }
 
 fn source_kind(path: &Path) -> Option<SourceKind> {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if matches!(
+        filename,
+        "Cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "Pipfile.lock"
+            | "composer.lock"
+            | "Gemfile.lock"
+            | "go.sum"
+            | "flake.lock"
+    ) || filename.ends_with(".min.js")
+        || filename.ends_with(".min.css")
+        || filename.ends_with(".map")
+    {
+        return None;
+    }
+    if matches!(
+        filename,
+        "Dockerfile" | "Makefile" | "Justfile" | "Containerfile"
+    ) {
+        return Some(SourceKind::Text { note: false });
+    }
     let language = match extension(path).to_ascii_lowercase().as_str() {
         "rs" => CodeLanguage::Rust,
         "go" => CodeLanguage::Go,
@@ -111,10 +142,12 @@ fn source_kind(path: &Path) -> Option<SourceKind> {
         "tsx" => CodeLanguage::Tsx,
         "js" | "jsx" => CodeLanguage::JavaScript,
         "php" => CodeLanguage::Php,
+        "py" | "pyi" => CodeLanguage::Python,
         "md" | "markdown" => return Some(SourceKind::Markdown),
         "txt" | "rst" | "org" => return Some(SourceKind::Text { note: true }),
-        "py" | "rb" | "java" | "kt" | "swift" | "c" | "h" | "cpp" | "hpp" | "sh" | "bash"
-        | "zsh" => return Some(SourceKind::Text { note: false }),
+        "toml" | "yaml" | "yml" | "json" | "sql" | "proto" | "tf" | "hcl" | "graphql" | "gql"
+        | "ini" | "cfg" | "xml" | "rb" | "java" | "kt" | "swift" | "c" | "h" | "cpp" | "hpp"
+        | "sh" | "bash" | "zsh" => return Some(SourceKind::Text { note: false }),
         _ => return None,
     };
     Some(SourceKind::Code(language))
@@ -122,6 +155,21 @@ fn source_kind(path: &Path) -> Option<SourceKind> {
 
 pub(crate) fn supported(path: &Path) -> bool {
     source_kind(path).is_some()
+}
+
+pub(crate) fn admitted_size(path: &Path, bytes: u64) -> bool {
+    supported(path)
+        && (!matches!(
+            extension(path).to_ascii_lowercase().as_str(),
+            "json" | "yaml" | "yml" | "xml"
+        ) || bytes <= 262_144)
+}
+
+fn code_language(path: &Path) -> Option<CodeLanguage> {
+    match source_kind(path) {
+        Some(SourceKind::Code(language)) => Some(language),
+        _ => None,
+    }
 }
 
 pub(crate) fn structural_capability(path: &Path) -> &'static str {
@@ -140,7 +188,7 @@ pub(crate) fn declaration_limitation(path: &Path) -> Option<&'static str> {
             "Declaration and call-name indexing are unavailable for Markdown; indexed headings remain searchable.",
         ),
         Some(SourceKind::Text { .. }) => Some(
-            "Declaration and call-name indexing are unavailable for this language; indexed text remains searchable.",
+            "Declaration and call-name indexing are unavailable for this file format; indexed text remains searchable.",
         ),
         None => Some("This file extension is outside the supported index formats."),
     }
@@ -245,7 +293,13 @@ fn extract_inner(
         if response_budget.is_none() {
             structure = structure::from_tree(tree.root_node(), text);
         }
-        code_spans(tree.root_node(), text, &structure.legacy_calls, &mut spans);
+        code_spans(
+            path,
+            tree.root_node(),
+            text,
+            &structure.legacy_calls,
+            &mut spans,
+        );
         spans
     } else {
         Vec::new()
@@ -331,7 +385,7 @@ fn extract_inner(
     Ok((passages, structure))
 }
 
-fn language(path: &Path) -> Option<Language> {
+pub(crate) fn language(path: &Path) -> Option<Language> {
     let Some(SourceKind::Code(language)) = source_kind(path) else {
         return None;
     };
@@ -342,6 +396,7 @@ fn language(path: &Path) -> Option<Language> {
         CodeLanguage::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
         CodeLanguage::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
         CodeLanguage::Php => tree_sitter_php::LANGUAGE_PHP.into(),
+        CodeLanguage::Python => tree_sitter_python::LANGUAGE.into(),
     })
 }
 
@@ -362,7 +417,14 @@ pub(crate) fn walk_named<'tree>(root: Node<'tree>, mut descend: impl FnMut(Node<
     }
 }
 
-fn code_spans(root: Node<'_>, source: &str, calls: &[(usize, String)], spans: &mut Vec<Span>) {
+fn code_spans(
+    path: &Path,
+    root: Node<'_>,
+    source: &str,
+    calls: &[(usize, String)],
+    spans: &mut Vec<Span>,
+) {
+    let python = matches!(code_language(path), Some(CodeLanguage::Python));
     walk_named(root, |node| {
         let selected = matches!(
             node.kind(),
@@ -381,12 +443,17 @@ fn code_spans(root: Node<'_>, source: &str, calls: &[(usize, String)], spans: &m
                 | "trait_item"
                 | "const_item"
                 | "static_item"
+                | "class_definition"
         ) || (node.kind() == "lexical_declaration" && has_function_value(node));
         if selected {
-            let mut start = node.start_byte();
+            let outer = node
+                .parent()
+                .filter(|parent| parent.kind() == "decorated_definition")
+                .unwrap_or(node);
+            let mut start = outer.start_byte();
             // Keep immediately adjacent documentation and attributes with their
             // declaration. A blank line ends the association.
-            let mut previous = node.prev_named_sibling();
+            let mut previous = outer.prev_named_sibling();
             while let Some(prefix) = previous {
                 if !matches!(
                     prefix.kind(),
@@ -408,8 +475,33 @@ fn code_spans(root: Node<'_>, source: &str, calls: &[(usize, String)], spans: &m
                 .and_then(|n| source.get(n.byte_range()))
                 .map(str::to_owned)
                 .unwrap_or_else(|| declaration_name(node, source));
-            let snippet = &source[start..node.end_byte()];
-            let test = symbol.starts_with("test_")
+            let end = if python && node.kind() == "class_definition" {
+                node.child_by_field_name("body")
+                    .map_or(node.end_byte(), |body| body.start_byte())
+            } else {
+                node.end_byte()
+            };
+            let Some(snippet) = source.get(start..end).filter(|snippet| !snippet.is_empty()) else {
+                return true;
+            };
+            let python_test = python && {
+                let mut parent = node.parent();
+                let mut in_test_class = false;
+                while let Some(ancestor) = parent {
+                    if ancestor.kind() == "class_definition"
+                        && ancestor
+                            .child_by_field_name("name")
+                            .is_some_and(|name| source[name.byte_range()].starts_with("Test"))
+                    {
+                        in_test_class = true;
+                        break;
+                    }
+                    parent = ancestor.parent();
+                }
+                in_test_class
+            };
+            let test = python_test
+                || symbol.starts_with("test_")
                 || symbol.starts_with("Test")
                 || snippet.contains("#[test]")
                 || snippet.contains("#[tokio::test]");
@@ -429,10 +521,10 @@ fn code_spans(root: Node<'_>, source: &str, calls: &[(usize, String)], spans: &m
                 .take(512)
                 .collect();
             let first_call = calls.partition_point(|(offset, _)| *offset < node.start_byte());
-            let after_calls = calls.partition_point(|(offset, _)| *offset < node.end_byte());
+            let after_calls = calls.partition_point(|(offset, _)| *offset < end);
             spans.push(Span {
                 start,
-                end: node.end_byte(),
+                end,
                 symbol,
                 parent_headings: Vec::new(),
                 test,
@@ -440,7 +532,7 @@ fn code_spans(root: Node<'_>, source: &str, calls: &[(usize, String)], spans: &m
                 declaration_line: node.start_position().row + 1,
                 calls: calls[first_call..after_calls].to_vec(),
             });
-            return false;
+            return python && node.kind() == "class_definition";
         }
         true
     });
@@ -473,7 +565,8 @@ pub(crate) fn identifier_words(text: &str) -> String {
 fn legacy_call_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     if matches!(
         node.kind(),
-        "call_expression"
+        "call"
+            | "call_expression"
             | "function_call_expression"
             | "member_call_expression"
             | "scoped_call_expression"
@@ -492,7 +585,7 @@ fn terminal_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
         if matches!(node.kind(), "identifier" | "field_identifier" | "name") {
             return source.get(node.byte_range());
         }
-        if let Some(child) = ["field", "name", "function"]
+        if let Some(child) = ["field", "attribute", "name", "function"]
             .iter()
             .find_map(|field| node.child_by_field_name(field))
         {
@@ -714,11 +807,152 @@ mod tests {
     }
 
     #[test]
-    fn format_capabilities_preserve_text_and_declaration_extraction() {
-        for (path, source) in [
-            ("work.py", "def python_marker(): pass\n"),
-            ("work.swift", "func swift_marker() {}\n"),
+    fn configuration_admission_shares_noise_and_size_boundaries() {
+        for name in [
+            "settings.toml",
+            "settings.yaml",
+            "settings.yml",
+            "data.json",
+            "schema.sql",
+            "api.proto",
+            "main.tf",
+            "main.hcl",
+            "api.graphql",
+            "api.gql",
+            "settings.ini",
+            "settings.cfg",
+            "settings.xml",
+            "Dockerfile",
+            "Makefile",
+            "Justfile",
+            "Containerfile",
         ] {
+            let path = Path::new(name);
+            assert!(supported(path), "{name}");
+            assert_eq!(structural_capability(path), "text_only");
+            assert!(
+                declaration_limitation(path)
+                    .unwrap()
+                    .contains("file format")
+            );
+        }
+        for name in [
+            "Cargo.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "bun.lock",
+            "bun.lockb",
+            "poetry.lock",
+            "Pipfile.lock",
+            "composer.lock",
+            "Gemfile.lock",
+            "go.sum",
+            "flake.lock",
+            "bundle.min.js",
+            "bundle.min.css",
+            "bundle.js.map",
+        ] {
+            assert!(!supported(Path::new(name)), "{name}");
+        }
+        for extension in ["json", "yaml", "yml", "xml"] {
+            let path = format!("data.{extension}");
+            assert!(admitted_size(Path::new(&path), 262_144));
+            assert!(!admitted_size(Path::new(&path), 262_145));
+        }
+        assert!(admitted_size(Path::new("schema.sql"), 262_145));
+    }
+
+    #[test]
+    fn python_decorated_ranges_share_the_outer_comment_anchor() {
+        for extension in ["py", "pyi"] {
+            for (declaration, symbol, class) in [
+                ("def deliver():\n    pass\n", "deliver", false),
+                ("class Queue:\n    pass\n", "Queue", true),
+            ] {
+                for gap in ["\n", "\n\n"] {
+                    let source = format!(
+                        "# detached café\n\n# attached café{gap}@trace\n# inside wrapper\n{declaration}"
+                    );
+                    let path = format!("queue.{extension}");
+                    let expected_start = if gap == "\n" {
+                        source.find("# attached").unwrap()
+                    } else {
+                        source.find("@trace").unwrap()
+                    };
+                    let expected_end = if class {
+                        source.find("pass").unwrap()
+                    } else {
+                        source.find("pass").unwrap() + "pass".len()
+                    };
+                    let (indexed, _) =
+                        extract_for_index(Path::new(&path), &source, &count).unwrap();
+                    let chunked =
+                        extract_for_response(Path::new(&path), &source, 254, 0, &count).unwrap();
+                    for passages in [&indexed, &chunked] {
+                        let passage = passages.iter().find(|p| p.symbol == symbol).unwrap();
+                        assert_eq!(passage.start_byte, expected_start, "{path}: {source}");
+                        assert_eq!(passage.end_byte, expected_end, "{path}: {source}");
+                        assert_eq!(passage.text, source[expected_start..expected_end]);
+                        assert!(passage.text.contains("# inside wrapper"));
+                        assert!(!passage.text.contains("# detached"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn python_methods_are_separate_test_passages_with_decorators() {
+        let source = "class TestQueue:\n    @trace\n    def deliver(self):\n        self.helper()\n\n@trace\ndef ordinary():\n    bare()\n";
+        let (passages, structure) = extract_for_index(Path::new("queue.pyi"), source, &|text| {
+            Ok(text.split_whitespace().count())
+        })
+        .unwrap();
+        assert_eq!(structure.declarations.len(), 3);
+        let method = passages
+            .iter()
+            .find(|passage| passage.symbol == "deliver")
+            .unwrap();
+        assert_eq!(method.kind, "test");
+        assert!(method.text.starts_with("@trace"));
+        assert_eq!(method.calls, ["helper"]);
+        let ordinary = passages
+            .iter()
+            .find(|passage| passage.symbol == "ordinary")
+            .unwrap();
+        assert_eq!(ordinary.kind, "code");
+        assert_eq!(
+            structural_capability(Path::new("work.py")),
+            "code_declarations"
+        );
+        assert_eq!(
+            structural_capability(Path::new("work.pyi")),
+            "code_declarations"
+        );
+    }
+
+    #[test]
+    fn python_nested_class_headers_keep_only_their_own_calls_and_test_kind() {
+        let source = "class TestOuter(make_base()):\n    class Inner(other_base()):\n        def deliver(self):\n            self.helper()\n\nclass Ordinary:\n    def run(self):\n        ordinary_call()\n";
+        let (passages, _) = extract_for_index(Path::new("queue.py"), source, &count).unwrap();
+        for (symbol, calls, kind) in [
+            ("TestOuter", vec!["make_base"], "test"),
+            ("Inner", vec!["other_base"], "test"),
+            ("deliver", vec!["helper"], "test"),
+            ("Ordinary", vec![], "code"),
+            ("run", vec!["ordinary_call"], "code"),
+        ] {
+            let passage = passages.iter().find(|p| p.symbol == symbol).unwrap();
+            assert_eq!(passage.calls, calls, "{symbol}");
+            assert_eq!(passage.kind, kind, "{symbol}");
+            assert_eq!(passage.text, source[passage.start_byte..passage.end_byte]);
+        }
+    }
+
+    #[test]
+    fn format_capabilities_preserve_text_and_declaration_extraction() {
+        for (path, source) in [("work.swift", "func swift_marker() {}\n")] {
             let path = Path::new(path);
             assert!(supported(path));
             assert_eq!(structural_capability(path), "text_only");

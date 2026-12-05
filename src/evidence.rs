@@ -4,7 +4,7 @@ use anyhow::Context;
 use laravel::Result;
 use laravel::db::{self, AnyRow, AnyTransaction, Value, sqlx::AssertSqlSafe};
 use serde::Serialize;
-use std::{collections::HashMap, fs};
+use std::{collections::HashMap, path::Path};
 
 #[derive(Debug, Serialize)]
 pub struct Evidence {
@@ -33,14 +33,19 @@ pub fn handle(id: i64, path: &str, start_line: usize, end_line: usize, text: &st
 pub async fn get(model: &str, cited_handle: &str, context_lines: usize) -> Result<Evidence> {
     let mut tx = snapshot().await?;
     let (mut result, file_hash) = validated(&mut tx, model, cited_handle).await?;
+    tx.commit().await?;
     if context_lines > 0 {
-        let bytes = fs::read(&result.path)
-            .with_context(|| format!("reading cited source {}", result.path))?;
-        crate::require!(
-            blake3::hash(&bytes).to_hex().as_str() == file_hash,
-            "cited source has changed; refresh the index before requesting surrounding lines"
-        );
-        let source = String::from_utf8(bytes).context("cited source must be UTF-8")?;
+        let root = result.root.clone();
+        let path = result.path.clone();
+        let source = tokio::task::spawn_blocking(move || {
+            store::source_files::verified_text(Path::new(&root), Path::new(&path), &file_hash)
+        })
+        .await?
+        .ok_or_else(|| StaleCitationError {
+            handle: cited_handle.to_owned(),
+            root: result.root.clone(),
+            path: result.path.clone(),
+        })?;
         let lines: Vec<_> = source.split_inclusive('\n').collect();
         crate::require!(
             result.start_line > 0 && result.end_line <= lines.len(),
@@ -55,7 +60,6 @@ pub async fn get(model: &str, cited_handle: &str, context_lines: usize) -> Resul
         result.start_line = start;
         result.end_line = end;
     }
-    tx.commit().await?;
     Ok(result)
 }
 
@@ -68,6 +72,8 @@ pub struct Outline {
     /// The metadata extracted for this file format in the current indexer.
     pub capability: &'static str,
     pub limitation: Option<&'static str>,
+    pub resolution: &'static str,
+    pub evidence: &'static str,
     pub declarations: Vec<Declaration>,
 }
 
@@ -81,6 +87,8 @@ pub struct Declaration {
     pub declaration_line: usize,
     pub start_line: usize,
     pub end_line: usize,
+    pub ambiguous_symbol: bool,
+    pub ambiguous_definition_count: usize,
     /// Direct call-name evidence, omitted when the symbol is ambiguous in this root.
     pub tests: Vec<TestReference>,
 }
@@ -137,8 +145,21 @@ pub(crate) async fn outline_in(
             declaration_line: number(&row, 4)?,
             start_line,
             end_line,
+            ambiguous_symbol: false,
+            ambiguous_definition_count: 0,
             tests: Vec::new(),
         });
+    }
+    let mut definition_counts = HashMap::<String, usize>::new();
+    for row in rows(
+        tx,
+        model,
+        include_str!("evidence/definition_counts.sql"),
+        &[cited.root.as_str().into(), cited.path.as_str().into()],
+    )
+    .await?
+    {
+        definition_counts.insert(row.try_get(0)?, number(&row, 1)?);
     }
     let mut tests = HashMap::<String, Vec<TestReference>>::new();
     for row in rows(
@@ -177,7 +198,14 @@ pub(crate) async fn outline_in(
             });
     }
     for declaration in &mut declarations {
-        declaration.tests = tests.remove(&declaration.symbol).unwrap_or_default();
+        declaration.ambiguous_definition_count = definition_counts
+            .get(&declaration.symbol)
+            .copied()
+            .unwrap_or_default();
+        declaration.ambiguous_symbol = declaration.ambiguous_definition_count > 1;
+        if !declaration.ambiguous_symbol {
+            declaration.tests = tests.remove(&declaration.symbol).unwrap_or_default();
+        }
     }
     Ok(Outline {
         handle: cited.handle.clone(),
@@ -185,6 +213,8 @@ pub(crate) async fn outline_in(
         path: cited.path.clone(),
         capability: crate::passages::structural_capability(std::path::Path::new(&cited.path)),
         limitation: crate::passages::declaration_limitation(std::path::Path::new(&cited.path)),
+        resolution: "syntactic_name",
+        evidence: "Syntactic declaration and direct call-name matches; not type-resolved.",
         declarations,
     })
 }
@@ -265,7 +295,9 @@ pub(crate) async fn rows(
 
 /// A transaction-local cursor bounds client-side passage storage. Callers consume
 /// one cursor at a time. Ending the transaction also releases the cursor.
-pub(crate) struct RowBatches;
+pub(crate) struct RowBatches {
+    cursor: String,
+}
 
 pub(crate) const ROW_BATCH_SIZE: usize = 128;
 
@@ -277,27 +309,33 @@ impl RowBatches {
         bindings: &[Value<'_>],
     ) -> Result<Self> {
         let table = store::passage_table(model)?;
-        let sql = format!(
-            "DECLARE semlar_evidence_rows NO SCROLL CURSOR FOR {}",
-            sql.replace("{passages}", table)
-        );
-        let mut query = tx.query(AssertSqlSafe(sql));
+        let sql = sql.replace("{passages}", table);
+        // SQLx caches the result columns of FETCH by statement text. Give
+        // different query projections different cursor names on the same connection.
+        let key = blake3::hash(sql.as_bytes()).to_hex();
+        let cursor = format!("semlar_evidence_{}", &key[..24]);
+        let mut query = tx.query(AssertSqlSafe(format!(
+            "DECLARE {cursor} NO SCROLL CURSOR FOR {sql}"
+        )));
         for binding in bindings {
             query = query.bind(binding.clone());
         }
         query.statement().await?;
-        Ok(Self)
+        Ok(Self { cursor })
     }
 
     pub(crate) async fn close(self, tx: &mut AnyTransaction<'_>) -> Result<()> {
-        tx.query("CLOSE semlar_evidence_rows").statement().await?;
+        tx.query(AssertSqlSafe(format!("CLOSE {}", self.cursor)))
+            .statement()
+            .await?;
         Ok(())
     }
 
     /// Advance within the ordered result without sending those rows to the client.
     pub(crate) async fn skip(&mut self, tx: &mut AnyTransaction<'_>, count: i64) -> Result<()> {
         tx.query(AssertSqlSafe(format!(
-            "MOVE FORWARD {count} FROM semlar_evidence_rows"
+            "MOVE FORWARD {count} FROM {}",
+            self.cursor
         )))
         .statement()
         .await?;
@@ -305,9 +343,19 @@ impl RowBatches {
     }
 
     pub(crate) async fn next(&mut self, tx: &mut AnyTransaction<'_>) -> Result<Vec<AnyRow>> {
+        self.next_limit(tx, ROW_BATCH_SIZE).await
+    }
+
+    pub(crate) async fn next_limit(
+        &mut self,
+        tx: &mut AnyTransaction<'_>,
+        limit: usize,
+    ) -> Result<Vec<AnyRow>> {
         Ok(tx
             .query(AssertSqlSafe(format!(
-                "FETCH FORWARD {ROW_BATCH_SIZE} FROM semlar_evidence_rows"
+                "FETCH FORWARD {} FROM {}",
+                limit.min(ROW_BATCH_SIZE),
+                self.cursor
             )))
             .select()
             .await?)
@@ -329,3 +377,98 @@ impl std::fmt::Display for CitationUnavailable {
 }
 
 impl std::error::Error for CitationUnavailable {}
+
+#[derive(Debug)]
+pub struct StaleCitationError {
+    pub handle: String,
+    pub root: String,
+    pub path: String,
+}
+
+impl std::fmt::Display for StaleCitationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "cited source has changed; refresh the index before requesting surrounding lines",
+        )
+    }
+}
+impl std::error::Error for StaleCitationError {}
+
+#[derive(Debug, Serialize)]
+pub struct CitationRecovery {
+    pub error: &'static str,
+    pub message: String,
+    pub handle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub suggested_commands: Vec<String>,
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+/// Recover only metadata supported by this handle or its retained history.
+pub async fn citation_recovery(
+    model: &str,
+    cited_handle: &str,
+    error: &laravel::Error,
+) -> Result<Option<CitationRecovery>> {
+    if let Some(stale) = error.downcast_ref::<StaleCitationError>() {
+        return Ok(Some(CitationRecovery {
+            error: "stale_source",
+            message: stale.to_string(),
+            handle: stale.handle.clone(),
+            root: Some(stale.root.clone()),
+            path: Some(stale.path.clone()),
+            suggested_commands: vec![
+                format!("semlar index {}", shell_quote(&stale.root)),
+                format!("semlar relocate {}", stale.handle),
+            ],
+        }));
+    }
+    if error.downcast_ref::<CitationUnavailable>().is_none() {
+        return Ok(None);
+    }
+    let mut tx = snapshot().await?;
+    let previous = tx
+        .query("SELECT root,path FROM passage_history WHERE model=$1 AND handle=$2")
+        .bind(model)
+        .bind(cited_handle)
+        .select_one()
+        .await?;
+    let root = previous
+        .as_ref()
+        .map(|row| row.try_get::<String>("root"))
+        .transpose()?;
+    let path = previous
+        .as_ref()
+        .map(|row| row.try_get::<String>("path"))
+        .transpose()?;
+    let mut suggested_commands = Vec::new();
+    if let Some(root) = &root {
+        suggested_commands.push(format!("semlar index {}", shell_quote(root)));
+    }
+    suggested_commands.push(format!("semlar relocate {cited_handle}"));
+    tx.commit().await?;
+    Ok(Some(CitationRecovery {
+        error: "citation_unavailable",
+        message: error.to_string(),
+        handle: cited_handle.to_owned(),
+        root,
+        path,
+        suggested_commands,
+    }))
+}
+
+impl std::fmt::Display for CitationRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "{}", self.message)?;
+        for command in &self.suggested_commands {
+            writeln!(f, "{command}")?;
+        }
+        Ok(())
+    }
+}

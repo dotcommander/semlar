@@ -120,3 +120,189 @@ fn roots_scope_locations_messages_and_reference_limits_even_offline() -> Result<
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned base model assets"]
+fn checkout_scope_is_independent_of_output_mode() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let a = fixture.root("a")?;
+    let b = fixture.root("b")?;
+    for (root, checkout) in [(&a, "alpha"), (&b, "beta")] {
+        fs::create_dir(root.join("src"))?;
+        fs::write(
+            root.join("src/search.rs"),
+            format!("fn refresh() {{ refresh_marker(); {checkout}(); }}\n"),
+        )?;
+    }
+    fixture.index(BASE, &[&a, &b])?;
+    let nested = a.join("src");
+    let run = |cwd: &Path, args: &[&str], scope: &str| -> Result<Value> {
+        let output = fixture
+            .command(BASE, args)
+            .env("SEMLAR_SCOPE", scope)
+            .current_dir(cwd)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    for args in [
+        vec!["search", "refresh", "--mode", "lexical"],
+        vec![
+            "context",
+            "refresh",
+            "--mode",
+            "lexical",
+            "--budget-bytes",
+            "2048",
+        ],
+        vec!["refs", "refresh_marker"],
+        vec!["trace", "--call", "refresh_marker"],
+    ] {
+        let mut args = args;
+        args.extend(["--json", "--no-interaction"]);
+        let local = run(&nested, &args, "nearest")?;
+        assert_eq!(local["scope"], "nearest_root");
+        assert!(!local.to_string().contains(b.to_str().unwrap()));
+        if matches!(args[0], "search" | "context") {
+            assert_eq!(local["snapshot"]["root"].as_str(), a.to_str());
+        }
+        let global = run(fixture.temp.path(), &args, "nearest")?;
+        assert_eq!(global["scope"], "all_roots");
+        assert!(
+            global.to_string().contains(b.to_str().unwrap()),
+            "{args:?}: {global}"
+        );
+        assert_eq!(run(&nested, &args, "all")?["scope"], "all_roots");
+        let mut explicit = args.clone();
+        explicit.extend(["--root", b.to_str().unwrap()]);
+        assert_eq!(run(&nested, &explicit, "all")?["scope"], "explicit_root");
+        args.push("--all-roots");
+        assert_eq!(run(&nested, &args, "nearest")?["scope"], "all_roots");
+    }
+    let args = [
+        "search", "refresh", "--mode", "lexical", "--dir", "src", "--json",
+    ];
+    assert_eq!(
+        run(&nested, &args, "nearest")?["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        !fixture
+            .command(BASE, &args)
+            .current_dir(&nested)
+            .env("SEMLAR_SCOPE", "all")
+            .status()?
+            .success()
+    );
+    assert!(
+        !fixture
+            .command(BASE, &["refs", "refresh", "--strict-root"])
+            .current_dir(fixture.temp.path())
+            .env("SEMLAR_SCOPE", "nearest")
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned base model assets"]
+fn agent_quick_reference_reuses_citations_and_preserves_patch_output() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("checkout")?;
+    fs::write(root.join("index.rs"), "fn refresh() { index_refresh(); }\n")?;
+    fixture.index(BASE, &[&root])?;
+    let json = |args: &[&str]| -> Result<Value> {
+        let output = fixture.command(BASE, args).current_dir(&root).output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    assert_eq!(
+        json(&["find", "refresh", "--root", ".", "--json"])?["hits"][0]["path"],
+        "index.rs"
+    );
+    let found = json(&[
+        "search",
+        "index refresh",
+        "--root",
+        ".",
+        "--refresh",
+        "--json",
+    ])?;
+    let citation = handle(&found["hits"][0]);
+    let context = json(&[
+        "context",
+        "index refresh",
+        "--root",
+        ".",
+        "--mode",
+        "lexical",
+        "--budget-bytes",
+        "2048",
+        "--json",
+    ])?;
+    assert!(!array(&context, "sources").is_empty());
+    assert_eq!(
+        json(&["get", citation, "--context-lines", "3", "--json"])?["symbol"],
+        "refresh"
+    );
+    assert_eq!(
+        json(&["impact", citation, "--json"])?["resolution"],
+        "syntactic_name"
+    );
+
+    let patch = "--- a/index.rs\n+++ b/index.rs\n@@ -1 +1 @@\n-fn refresh() { old(); }\n+fn refresh() { index_refresh(); }\n";
+    let review: Value = serde_json::from_str(&fixture.success(
+        BASE,
+        &["review", "--root", root.to_str().unwrap(), "--json"],
+        patch,
+    )?)?;
+    assert_eq!(review["change_coverage"], "complete");
+    let review: Value = serde_json::from_str(&fixture.success(
+        BASE,
+        &[
+            "review",
+            "--root",
+            root.to_str().unwrap(),
+            "--refresh",
+            "--json",
+        ],
+        patch,
+    )?)?;
+    assert_eq!(review["refreshed"]["root"].as_str(), root.to_str());
+    assert_eq!(review["change_coverage"], "complete");
+
+    use std::{io::Write, process::Stdio};
+    let mut child = fixture
+        .command(BASE, &["review", "--root", ".", "--json"])
+        .current_dir(&root)
+        .env("SEMLAR_DATABASE_URL", "postgresql://127.0.0.1:1/offline")
+        .env("SEMLAR_MODEL_DIR", root.join("missing"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(patch.as_bytes())?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    let offline: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(offline["index_evidence"]["status"], "unavailable");
+    assert_eq!(offline["change_coverage"], "complete");
+    assert!(
+        offline["hunks"][0]["patch_handle"]
+            .as_str()
+            .unwrap()
+            .starts_with("patch1-")
+    );
+    Ok(())
+}

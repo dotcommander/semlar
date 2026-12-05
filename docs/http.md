@@ -4,7 +4,7 @@
 
 ## Use embeddings in an app
 
-With the CLI installed, start the server in your first terminal. If the configured model is missing, an interactive startup offers to install it and then continues startup. The installer uses Python 3 and verifies the model, using curl if a download is needed. The embedding server runs without PostgreSQL.
+With the CLI installed, start the server in your first terminal. If the configured model is missing, an interactive startup offers to install it and then continues startup. The native installer verifies the pinned SHA-256 digest of each asset before publishing the model. The embedding server runs without PostgreSQL.
 
 ```sh
 semlar serve --port 9000
@@ -46,7 +46,7 @@ To check the active model and its dimensions, run `curl -fsS http://127.0.0.1:90
 
 ### Select the model per request
 
-One server can embed documents with `potion-base-32M`, `potion-retrieval-32M`, or `potion-code-16M-v2`. Pass `model` to either embedding endpoint. For example, to embed a rewritten passage with the retrieval model:
+One server can use the three pinned models and any registered local Model2Vec models. Pass `model` to either embedding endpoint. For example, to embed a rewritten passage with the retrieval model:
 
 ```sh
 curl --fail-with-body -sS http://127.0.0.1:9000/api/embed \
@@ -56,7 +56,33 @@ curl --fail-with-body -sS http://127.0.0.1:9000/api/embed \
 
 The server loads each model on first use. `SEMLAR_MODEL_DIR` overrides the directory for the configured default. Additional models use their standard installation directories. If a model cannot load, the request returns HTTP 503. Install or repair its assets with `semlar model install --model NAME` and retry the same request.
 
-Omitting `model` selects the server default. Search and indexing also use that default. Successful embedding responses include `X-Semlar-Model-Identity`, which identifies the model, encoding version, and asset digest. Store it alongside reusable vectors and compare identities before combining vectors. Base and retrieval both produce 512 coordinates in different vector spaces.
+Omitting `model` selects the server default. Indexed operations require the base or code model. Successful embedding responses include `X-Semlar-Model-Identity`, which identifies the model, encoding version, and asset digest. Store it alongside reusable vectors and compare identities before combining vectors. Base and retrieval both produce 512 coordinates in different vector spaces.
+
+### Load state and readiness
+
+`GET /health` returns `status`, the default model name and dimensions, and `load_state` (`unloaded`, `loading`, `ready`, or `failed`). It does no encoder initialization. `GET /ready` loads or reuses the default encoder. A 200 response includes its identity header. A 503 response describes how to repair the model. Retry the probe after installing or repairing the assets. Requests arriving during initialization share the load. For unattended startup, `semlar --no-interaction serve --preload` verifies the default model before opening the port and exits nonzero if loading fails. [Service templates and operation](services.md)
+
+### Register a local model and select an input role
+
+```sh
+semlar model register my-retriever --source ./model2vec-assets \
+  --query-prefix 'query: ' --document-prefix 'passage: '
+```
+
+Registration validates the local model, saves its assets, and derives its dimensions and token limit. Prefixes are optional and applied literally, including trailing spaces. The identity covers the assets and both prefixes. Use the registered ID in `model` or select it as the server default with `SEMLAR_MODEL`. The three pinned IDs and the OpenAI compatibility alias are reserved.
+
+Native `/api/embed` uses the selected `kind`. Ranking encodes its query with the query prefix and its candidate passages with the document prefix. OpenAI embeddings use the document prefix. The three pinned models use empty prefixes for both roles.
+
+### Token limits and truncation
+
+| Model | Encoding limit |
+| --- | --- |
+| `potion-base-32M` | First 256 IDs after adding start and end tokens. Up to 254 content tokens fit with both framing tokens. |
+| `potion-code-16M-v2` | First 256 unframed WordPiece IDs. |
+| `potion-retrieval-32M` | Native Model2Vec limit of 512 IDs, with its character cutoff of 512 times the tokenizer’s median token length applied first. |
+| Registered model | Native tokenizer and the registered model’s configured token limit, including any role prefix. |
+
+Native embedding JSON includes `truncated_indices`, a zero-based array in request order. Packed and OpenAI responses carry the same array as JSON in `X-Semlar-Truncated-Indices`. An empty array means all inputs fit. OpenAI `usage.prompt_tokens` and `usage.total_tokens` count the full content tokens before clipping, excluding framing. Ranking includes `query_truncated: true` or `truncated_indices` when the query or any candidate was clipped.
 
 ### Read packed float32 vectors
 
@@ -113,7 +139,7 @@ curl -sS http://127.0.0.1:9000/api/search \
   -d '{"query":"what happens when indexing fails?","kinds":["test"],"limit":3}'
 ```
 
-Use `POST /api/context` for cited excerpts that fit a token budget. Send the same JSON and add `"budget":600` to request up to 600 tokens.
+Use `POST /api/context` for cited excerpts within a budget. Set `"budget":600` for 600 WordPiece tokens or `"budget_bytes":2048` for 2,048 UTF-8 bytes. Sending both returns HTTP 422. Lexical byte mode works without local model assets. The response reports the rendered context size in `used_bytes`, the active `budget_unit`, and the token-mode `tokenizer`. `omitted_hits` counts unique candidates omitted for budget. `duplicate_hits` counts repeated candidates separately.
 
 Both endpoints accept `query`, `mode`, `root`, `dir`, `kinds`, `limit` and `rerank`. Set `"dir":"packages/worker"` with a registered `root` to search indexed passages in that directory and its descendants. Search also accepts `explain`. The default limit is 10 (range 1–1000). The default context budget is 2,000 tokens.
 
@@ -132,7 +158,7 @@ result = client.embeddings.create(
 print(result.model, result.usage.prompt_tokens, len(result.data[0].embedding))
 ```
 
-`GET /v1/models` (Python: `client.models.list()`) lists the local models Semlar can load, even before the first embedding request. Pass any returned `id` directly to `client.embeddings.create`. Discovery requires no database. If no models load, the endpoint returns HTTP 200 with `{"object":"list","data":[]}`.
+`GET /v1/models` (Python: `client.models.list()`) lists installed candidates by inspecting metadata and checking the required asset files. Listing leaves encoders unloaded. The first inference request verifies the selected model. Pass any returned `id` directly to `client.embeddings.create`. Discovery requires no database. If no candidates are installed, the endpoint returns HTTP 200 with `{"object":"list","data":[]}`.
 
 `POST /v1/embeddings` accepts a single string or a batch of 1–256 strings. Each entry’s index matches its input position. With the SDK’s default encoding, Semlar sends padded Base64 and the SDK decodes each vector to floats. Direct HTTP requests default to float arrays. If you supply `dimensions`, use the requested model’s width (512 for base or retrieval, 256 for code).
 
@@ -140,7 +166,7 @@ print(result.model, result.usage.prompt_tokens, len(result.data[0].embedding))
 
 Chunk a long manual when a search result should land on the paragraph that answers the question. Store each chunk’s source range alongside its vector so your app can reopen the passage. A short ticket that already makes sense as one item can go straight to `/api/embed`.
 
-Send a document’s text to `POST /api/chunk`. The optional `path` is a filename hint for finding Markdown headings or code symbols. The server reads the text from the request. This endpoint works with any installed Semlar model and requires no database.
+Send a document’s text to `POST /api/chunk`. Set the optional `model` to use its tokenizer for both splitting and counting. The response includes the model name and `X-Semlar-Model-Identity`. Unknown IDs return 422 and unavailable assets return 503. The optional `path` is a filename hint for finding Markdown headings or code symbols. The server reads the text from the request. This endpoint works with any installed Semlar model and requires no database.
 
 From the Semlar checkout, send the README with a 250-token limit per passage.
 

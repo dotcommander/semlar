@@ -6,6 +6,49 @@ use std::fs;
 
 #[test]
 #[ignore = "requires PostgreSQL and the pinned base model"]
+fn incomplete_source_does_not_prevent_valid_neighbor_publication() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("incomplete")?;
+    for (path, source) in [
+        ("broken.rs", "fn before() { queue.run(); }\nfn broken("),
+        (
+            "broken.go",
+            "package p\nfunc before() { queue.run() }\nfunc broken(",
+        ),
+        (
+            "broken.ts",
+            "function before() { queue.run(); }\nfunction broken(",
+        ),
+        (
+            "broken.tsx",
+            "function before() { queue.run(); return <div/>; }\nfunction broken(",
+        ),
+        (
+            "broken.js",
+            "function before() { queue.run(); }\nfunction broken(",
+        ),
+        (
+            "broken.php",
+            "<?php function before() { $queue->run(); }\nfunction broken(",
+        ),
+        ("broken.py", "def before():\n    queue.run()\ndef broken("),
+        ("neighbor.py", "def neighbor():\n    client.deliver()\n"),
+    ] {
+        fs::write(root.join(path), source)?;
+    }
+    fixture.index(BASE, &[&root])?;
+    assert_eq!(fixture.sql("SELECT count(*) FROM files")?, "8");
+    assert_eq!(fixture.sql("SELECT count(*) FROM call_occurrences WHERE path LIKE '%neighbor.py' AND target='client.deliver'")?, "1");
+    assert_eq!(
+        fixture.sql("SELECT count(*) FROM call_occurrences WHERE start_byte >= end_byte")?,
+        "0"
+    );
+    assert_eq!(fixture.sql("SELECT count(*) FROM file_declarations WHERE start_byte >= end_byte OR body_start_byte < start_byte OR body_end_byte > end_byte")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and the pinned base model"]
 fn versioned_refresh_backfills_occurrences_and_preserves_existing_citations() -> Result<()> {
     let fixture = Fixture::new()?;
     let root = fixture.root("backfill")?;

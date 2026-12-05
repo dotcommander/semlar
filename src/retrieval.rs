@@ -54,7 +54,7 @@ impl SearchOptions<'_> {
 
         let Some(dir) = self.dir else { return Ok(None) };
         if self.root.is_none() {
-            laravel::abort!(422, "dir requires an explicit registered root");
+            laravel::abort!(422, "dir requires a single registered root");
         }
         if dir.is_empty() || dir.contains('\0') {
             laravel::abort!(422, "dir must be a nonempty relative directory");
@@ -120,7 +120,15 @@ pub struct ContextSource {
 #[derive(Debug, Serialize)]
 pub struct ContextResult {
     pub budget: usize,
+    pub budget_unit: &'static str,
     pub used_tokens: usize,
+    pub used_bytes: usize,
+    pub tokenizer: Option<String>,
+    /// Unique candidates excluded because the rendered context exceeded its budget.
+    pub omitted_hits: usize,
+    pub duplicate_hits: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<crate::registered_root::Snapshot>,
     /// Exact text measured against the budget, including paths and headings.
     pub context: String,
     pub sources: Vec<ContextSource>,
@@ -298,9 +306,34 @@ impl SearchIndex {
             .iter()
             .map(|kind| kind.name().to_owned())
             .collect();
+        let prepared = if mode == Ranking::Lexical {
+            None
+        } else {
+            let encoder = laravel::resolve::<crate::services::Encoder>().await?;
+            let model = encoder.load_indexed().await?;
+            let text = query.to_owned();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    let vector = model
+                        .encode_batch(
+                            std::slice::from_ref(&text),
+                            crate::search_model::Role::Query,
+                        )?
+                        .vectors
+                        .pop()
+                        .ok_or_else(|| anyhow::anyhow!("query embedding is missing"))?;
+                    Ok::<_, anyhow::Error>((model, text, vector))
+                })
+                .await??,
+            )
+        };
+        let identity = prepared
+            .as_ref()
+            .map(|(model, _, _)| model.identity().to_owned());
+        let embedding = prepared.map(|(_, query, vector)| (query, vector));
         // Hybrid search obtains lexical and vector candidates before hydration.
         // All three reads must see the same generation during a refresh.
-        let (hits, snapshot) = laravel::db::transaction(async |tx| {
+        let (hits, snapshot) = crate::services::with_prepared_query(embedding, laravel::db::transaction(async |tx| {
             tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 .statement()
                 .await?;
@@ -318,15 +351,21 @@ impl SearchIndex {
             let root = snapshot.as_ref().map(|snapshot| snapshot.root.as_str());
             let prefix = root.zip(directory.as_ref()).and_then(|(root, relative)| {
                 // The final separator excludes similarly named siblings.
-                (!relative.as_os_str().is_empty())
-                    .then(|| format!("{}/", Path::new(root).join(relative).display()))
+                (!relative.as_os_str().is_empty()).then(|| {
+                    format!(
+                        "{}{}",
+                        Path::new(root).join(relative).display(),
+                        std::path::MAIN_SEPARATOR
+                    )
+                })
             });
-            if mode != Ranking::Lexical {
-                let encoder = laravel::resolve::<crate::services::Encoder>().await?;
-                let model = encoder.load_indexed().await?;
-                let indexed = crate::store::metadata(&self.model_name, "model_identity").await?;
+            if let Some(identity) = identity.as_deref() {
+                let indexed = tx.query("SELECT value FROM meta WHERE model=$1 AND key='model_identity'")
+                    .bind(self.model_name.as_str())
+                    .scalar::<String>()
+                    .await?;
                 require!(
-                    indexed.as_deref() == Some(model.identity()),
+                    indexed.as_deref() == Some(identity),
                     "index and query model differ; index the source roots with the selected model"
                 );
             }
@@ -351,7 +390,7 @@ impl SearchIndex {
             )
             .await?;
             Ok((hits, snapshot))
-        })
+        }))
         .await?;
         Ok(SearchResult {
             hits,
@@ -388,6 +427,20 @@ impl SearchIndex {
         options: SearchOptions<'_>,
         tokenizer: &SearchModel,
     ) -> Result<ContextResult> {
+        self.context_with_budget(query, budget, limit, mode, options, Some(tokenizer))
+            .await
+    }
+
+    /// A missing tokenizer selects exact UTF-8 byte accounting without model assets.
+    pub async fn context_with_budget(
+        &self,
+        query: &str,
+        budget: usize,
+        limit: usize,
+        mode: Ranking,
+        options: SearchOptions<'_>,
+        tokenizer: Option<&SearchModel>,
+    ) -> Result<ContextResult> {
         require!(
             (1..=1000).contains(&limit),
             "limit must be between 1 and 1000"
@@ -395,31 +448,54 @@ impl SearchIndex {
         let candidates = self
             .search_with_options(query, (limit * 6).clamp(32, 1000), mode, options)
             .await?;
-        let tokenizer = tokenizer.clone();
+        let tokenizer = tokenizer.cloned();
         Ok(tokio::task::spawn_blocking(move || {
-            assemble_context(candidates.hits, budget, limit, &tokenizer)
+            let mut result =
+                assemble_context_budget(candidates.hits, budget, limit, tokenizer.as_ref())?;
+            result.snapshot = candidates.snapshot;
+            Ok::<_, anyhow::Error>(result)
         })
         .await??)
     }
 }
 
+#[cfg(test)]
 fn assemble_context(
     hits: Vec<Hit>,
     budget: usize,
     limit: usize,
     tokenizer: &SearchModel,
 ) -> anyhow::Result<ContextResult> {
+    assemble_context_budget(hits, budget, limit, Some(tokenizer))
+}
+
+fn assemble_context_budget(
+    hits: Vec<Hit>,
+    budget: usize,
+    limit: usize,
+    tokenizer: Option<&SearchModel>,
+) -> anyhow::Result<ContextResult> {
     let mut result = ContextResult {
         budget,
+        budget_unit: if tokenizer.is_some() { "token" } else { "byte" },
         used_tokens: 0,
+        used_bytes: 0,
+        tokenizer: tokenizer.map(|model| format!("{}/wordpiece", model.name())),
+        omitted_hits: 0,
+        duplicate_hits: 0,
+        snapshot: None,
         context: String::new(),
         sources: Vec::new(),
     };
     let mut seen = HashSet::new();
+    let mut packed = HashSet::new();
     let mut independent_prefix = true;
     for hit in hits {
         let key = hit.text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if seen.contains(&key) {
+        if !seen.insert(key.clone()) {
+            result.duplicate_hits += 1;
+        }
+        if packed.contains(&key) {
             continue;
         }
         let old_len = result.context.len();
@@ -431,19 +507,20 @@ fn assemble_context(
             hit.path, hit.start_line, hit.end_line, hit.kind, hit.symbol, hit.text
         ));
         let section = &result.context[old_len..];
-        let independent = independent_prefix && tokenizer.independent_section(section);
-        let used = if independent {
-            result.used_tokens + tokenizer.tokens(section)?
-        } else {
-            tokenizer.tokens(&result.context)?
+        let independent =
+            tokenizer.is_some_and(|model| independent_prefix && model.independent_section(section));
+        let used = match tokenizer {
+            Some(model) if independent => result.used_tokens + model.tokens(section)?,
+            Some(model) => model.tokens(&result.context)?,
+            None => result.context.len(),
         };
         if used > budget {
             result.context.truncate(old_len);
             continue;
         }
+        packed.insert(key);
         independent_prefix = independent;
-        seen.insert(key);
-        result.used_tokens = used;
+        result.used_tokens = if tokenizer.is_some() { used } else { 0 };
         result.sources.push(ContextSource {
             handle: hit.handle,
             root: hit.root,
@@ -457,17 +534,84 @@ fn assemble_context(
             break;
         }
     }
-    let exact = tokenizer.tokens(&result.context)?;
-    anyhow::ensure!(
-        exact == result.used_tokens && exact <= budget,
-        "inconsistent context token count"
-    );
+    result.omitted_hits = seen.len() - packed.len();
+    result.used_bytes = result.context.len();
+    if let Some(tokenizer) = tokenizer {
+        let exact = tokenizer.tokens(&result.context)?;
+        anyhow::ensure!(
+            exact == result.used_tokens && exact <= budget,
+            "inconsistent context token count"
+        );
+    }
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn byte_hit(text: &str) -> Hit {
+        Hit {
+            handle: text.into(),
+            root: "/project".into(),
+            path: "/project/δ.rs".into(),
+            symbol: "café".into(),
+            kind: "code".into(),
+            start_line: 1,
+            end_line: 1,
+            text: text.into(),
+            source_sha256: String::new(),
+            start_byte: None,
+            end_byte: None,
+            signature: String::new(),
+            declaration_line: 1,
+            score: 0.0,
+            lexical_rank: None,
+            semantic_rank: None,
+            explanation: None,
+        }
+    }
+
+    #[test]
+    fn byte_budget_counts_multibyte_headers_separators_and_unique_omissions() -> anyhow::Result<()>
+    {
+        let first = "/project/δ.rs:1-1 [code] café\n東京";
+        let second = "/project/δ.rs:1-1 [code] café\nnext";
+        let combined = format!("{first}\n\n{second}");
+        for budget in 0..=combined.len() {
+            let result = assemble_context_budget(
+                vec![byte_hit("東京"), byte_hit("東京"), byte_hit("next")],
+                budget,
+                10,
+                None,
+            )?;
+            assert_eq!(result.budget_unit, "byte");
+            assert_eq!(result.tokenizer, None);
+            assert_eq!(result.used_tokens, 0);
+            assert_eq!(result.used_bytes, result.context.len());
+            assert!(result.used_bytes <= budget);
+            assert_eq!(result.duplicate_hits, 1);
+            assert_eq!(result.omitted_hits + result.sources.len(), 2);
+            if budget == first.len() {
+                assert_eq!(result.context, first);
+            }
+            if budget == combined.len() {
+                assert_eq!(result.context, combined);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shorter_duplicate_citation_can_fit_after_long_header_is_omitted() -> anyhow::Result<()> {
+        let mut longer = byte_hit("same");
+        longer.path = "long".repeat(50);
+        let result = assemble_context_budget(vec![longer, byte_hit("same")], 50, 2, None)?;
+        assert_eq!(result.sources.len(), 1);
+        assert_eq!(result.duplicate_hits, 1);
+        assert_eq!(result.omitted_hits, 0);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires both indexed models"]
@@ -504,7 +648,7 @@ mod tests {
                 let mut expected = String::new();
                 let mut seen = HashSet::new();
                 for hit in hits() {
-                    if seen.contains(&hit.text) {
+                    if !seen.insert(hit.text.clone()) {
                         continue;
                     }
                     let mut candidate = expected.clone();
@@ -517,7 +661,6 @@ mod tests {
                     ));
                     if model.tokens(&candidate)? <= budget {
                         expected = candidate;
-                        seen.insert(hit.text);
                     }
                 }
                 let actual = assemble_context(hits(), budget, 10, &model)?;

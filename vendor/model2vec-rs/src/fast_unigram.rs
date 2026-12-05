@@ -24,7 +24,9 @@
 //! [`FastUnigram::from_tokenizer`] so the caller falls back to the crate.
 
 use crate::trie::{DoubleArrayTrie, NONE};
-use tokenizers::{Model, OffsetReferential, OffsetType, PreTokenizer, Tokenizer, models::ModelWrapper};
+use tokenizers::{
+    Model, OffsetReferential, OffsetType, PreTokenizer, Tokenizer, models::ModelWrapper,
+};
 
 /// `tokenizers`' `K_UNK_PENALTY`: an unknown character scores this much below
 /// the lowest-scoring piece.
@@ -121,7 +123,9 @@ impl FastUnigram {
         }
         let mut out = Vec::new();
         let mut best = Vec::new();
-        for (piece, _, tokens) in pretokenized.get_splits(OffsetReferential::Normalized, OffsetType::None) {
+        for (piece, _, tokens) in
+            pretokenized.get_splits(OffsetReferential::Normalized, OffsetType::None)
+        {
             match tokens {
                 Some(tokens) => out.extend(tokens.iter().map(|t| t.id)),
                 None => self.viterbi(piece, &mut best, &mut out),
@@ -171,7 +175,12 @@ impl FastUnigram {
             }
             if !has_single_node {
                 let target = &mut best[starts_at + char_len];
-                self.relax(target, self.unk_score + score_till_here, starts_at, self.unk_id);
+                self.relax(
+                    target,
+                    self.unk_score + score_till_here,
+                    starts_at,
+                    self.unk_id,
+                );
             }
             starts_at += char_len;
         }
@@ -336,7 +345,9 @@ mod tests {
         };
         (0..n)
             .map(|_| {
-                let blocks: Vec<_> = (0..1 + next(3)).map(|_| BLOCKS[next(16) as usize]).collect();
+                let blocks: Vec<_> = (0..1 + next(3))
+                    .map(|_| BLOCKS[next(16) as usize])
+                    .collect();
                 (0..next(60))
                     .map(|_| {
                         if next(100) < 15 {
@@ -355,7 +366,8 @@ mod tests {
             ModelWrapper::Unigram(model) => serde_json::to_value(model).unwrap()["unk_id"].as_u64(),
             _ => panic!("not a Unigram tokenizer"),
         };
-        let fast = FastUnigram::from_tokenizer(tok, unk_id.map(|id| id as usize)).expect("fast path applies");
+        let fast = FastUnigram::from_tokenizer(tok, unk_id.map(|id| id as usize))
+            .expect("fast path applies");
         for text in texts {
             let want = tok
                 .encode_fast(text.as_str(), false)
@@ -370,7 +382,11 @@ mod tests {
     /// A small Unigram tokenizer over pieces cut from `texts`, with scores
     /// drawn from a handful of values so that tied paths are common.
     fn small_unigram(texts: &[String], byte_fallback: bool) -> Tokenizer {
-        let mut vocab = vec![json!(["<unk>", 0.0]), json!(["<s>", 0.0]), json!(["</s>", 0.0])];
+        let mut vocab = vec![
+            json!(["<unk>", 0.0]),
+            json!(["<s>", 0.0]),
+            json!(["</s>", 0.0]),
+        ];
         let mut seen = std::collections::HashSet::new();
         let mut i = 0u64;
         for text in texts.iter().take(60) {
@@ -396,10 +412,11 @@ mod tests {
                 }
             }
         }
-        let added = |id: usize, content: &str, normalized: bool, special: bool, single_word: bool| {
-            json!({"id": id, "content": content, "single_word": single_word, "lstrip": false,
+        let added =
+            |id: usize, content: &str, normalized: bool, special: bool, single_word: bool| {
+                json!({"id": id, "content": content, "single_word": single_word, "lstrip": false,
                    "rstrip": false, "normalized": normalized, "special": special})
-        };
+            };
         let n = vocab.len();
         let json = json!({
             "version": "1.0",

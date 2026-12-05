@@ -48,7 +48,7 @@ async fn named_command_controls_and_pages() -> Result<()> {
     let example = source_line(
         &root,
         "docs/commands.md",
-        "semlar get HANDLE --context-lines 3",
+        "semlar get HANDLE --context-lines 3 --json",
     )?;
     ensure!(array(&usage, "hits").iter().any(|h| covers(
         h,
@@ -78,7 +78,7 @@ async fn named_command_controls_and_pages() -> Result<()> {
     let hash = source_line(
         &root,
         "src/evidence.rs",
-        "blake3::hash(&bytes).to_hex().as_str() == file_hash",
+        "store::source_files::verified_text(Path::new(&root)",
     )?;
     let hits = array(&answer, "hits");
     let primary = hits

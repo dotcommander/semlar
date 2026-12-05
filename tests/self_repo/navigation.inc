@@ -9,7 +9,7 @@ fn navigate_semlar_from_lookup_to_failure_and_caller() -> Result<()> {
         "src/store.rs",
         "pub const HISTORY_LIMIT: usize = 10_000;",
     )?;
-    let threshold = source_line(&root, "src/search_model.rs", "if texts.len() < 8")?;
+    let threshold = source_line(&root, "src/search_model.rs", "let rows: Vec<_> = if texts.len() < 8")?;
     let failure = source_line(&root, "src/store.rs", "use their common root")?;
     let caller = source_line(
         &root,

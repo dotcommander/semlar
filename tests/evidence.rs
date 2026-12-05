@@ -20,26 +20,46 @@ fn citation_reads_survive_source_changes_and_surrounding_lines_require_matching_
     )?;
     assert_eq!(widened["start_line"], 1);
     assert!(text(&widened).contains("// prelude"));
+    let assert_stale = || -> Result<()> {
+        let output = fixture.output(
+            BASE,
+            &["get", handle(&cited), "--context-lines", "1", "--json"],
+            "",
+        )?;
+        assert!(!output.status.success());
+        let error: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(error["error"], "stale_source");
+        assert_eq!(error["handle"], handle(&cited));
+        assert_eq!(
+            fixture.json(BASE, &["get", handle(&cited), "--json"])?["text"],
+            cited["text"]
+        );
+        Ok(())
+    };
     fs::write(&file, "fn different() {}\n")?;
-    assert_eq!(
-        fixture.json(BASE, &["get", handle(&cited), "--json"])?["text"],
-        cited["text"]
-    );
-    assert!(
-        !fixture
-            .output(
-                BASE,
-                &["get", handle(&cited), "--context-lines", "1", "--json"],
-                ""
-            )?
-            .status
-            .success()
-    );
+    assert_stale()?;
     fs::remove_file(&file)?;
-    assert_eq!(
-        fixture.json(BASE, &["get", handle(&cited), "--json"])?["text"],
-        cited["text"]
-    );
+    assert_stale()?;
+    fs::create_dir(&file)?;
+    assert_stale()?;
+    fs::remove_dir(&file)?;
+    #[cfg(unix)]
+    {
+        // Even identical bytes outside the root cannot verify the working source.
+        let outside = fixture.temp.path().join("outside.rs");
+        fs::write(&outside, "// prelude\nfn work() {}\n// footer\n")?;
+        std::os::unix::fs::symlink(&outside, &file)?;
+        assert_stale()?;
+        fs::remove_file(&file)?;
+    }
+    let oversized = vec![b'x'; (8 << 20) + 1];
+    fs::write(&file, &oversized)?;
+    // A matching indexed hash isolates the optional read limit from hash rejection.
+    fixture.sql(&format!(
+        "UPDATE files SET hash='{}'",
+        blake3::hash(&oversized)
+    ))?;
+    assert_stale()?;
     fixture.sql("UPDATE base_passages SET text='replacement' WHERE symbol='work'")?;
     assert!(
         !fixture
@@ -74,11 +94,33 @@ fn outline_orders_declarations_and_abstains_from_ambiguous_direct_test_links() -
     )?;
     fs::write(
         other.join("foreign_test.rs"),
-        "#[test]\nfn foreign_work() { work(); }\n",
+        "fn work() {}\n#[test]\nfn foreign_work() { work(); }\n",
     )?;
     fixture.index(BASE, &[&root, &other])?;
-    let cited = fixture.hit(BASE, "work")?;
+    let search = fixture.json(
+        BASE,
+        &[
+            "search",
+            "work",
+            "--root",
+            root.to_str().unwrap(),
+            "--mode",
+            "lexical",
+            "--json",
+        ],
+    )?;
+    let cited = array(&search, "hits")
+        .iter()
+        .find(|hit| hit["symbol"] == "work")
+        .unwrap();
     let result = fixture.json(BASE, &["outline", handle(&cited), "--json"])?;
+    assert_eq!(result["resolution"], "syntactic_name");
+    assert!(
+        result["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("not type-resolved")
+    );
     let declarations = array(&result, "declarations");
     assert_eq!(
         declarations
@@ -88,6 +130,8 @@ fn outline_orders_declarations_and_abstains_from_ambiguous_direct_test_links() -
         ["alpha", "work", "clash", "clash"]
     );
     assert_eq!(array(&declarations[1], "tests").len(), 1);
+    assert_eq!(declarations[1]["ambiguous_symbol"], false);
+    assert_eq!(declarations[1]["ambiguous_definition_count"], 1);
     assert_eq!(declarations[1]["tests"][0]["symbol"], "test_work");
     for d in declarations {
         assert_citation(&fixture, BASE, d)?;
@@ -96,7 +140,9 @@ fn outline_orders_declarations_and_abstains_from_ambiguous_direct_test_links() -
         declarations
             .iter()
             .filter(|d| d["symbol"] == "clash")
-            .all(|d| array(d, "tests").is_empty())
+            .all(|d| array(d, "tests").is_empty()
+                && d["ambiguous_symbol"] == true
+                && d["ambiguous_definition_count"] == 2)
     );
     fs::write(root.join("duplicate.rs"), "fn work() {}\n")?;
     fixture.index(BASE, &[&root])?;
@@ -105,8 +151,12 @@ fn outline_orders_declarations_and_abstains_from_ambiguous_direct_test_links() -
         array(&result, "declarations")
             .iter()
             .filter(|d| d["symbol"] == "work")
-            .all(|d| array(d, "tests").is_empty())
+            .all(|d| array(d, "tests").is_empty()
+                && d["ambiguous_symbol"] == true
+                && d["ambiguous_definition_count"] == 2)
     );
+    let rendered = fixture.success(BASE, &["outline", handle(&cited)], "")?;
+    assert!(rendered.contains("ambiguous across 2 definitions; run semlar impact"));
     Ok(())
 }
 
@@ -206,7 +256,7 @@ fn outline_distinguishes_text_only_formats_from_empty_supported_code() -> Result
     fs::write(root.join("guide.md"), "# heading_marker\n")?;
     fixture.index(BASE, &[&root])?;
     for (query, capability, limited) in [
-        ("python_marker", "text_only", true),
+        ("python_marker", "code_declarations", false),
         ("swift_marker", "text_only", true),
         ("rust_marker", "code_declarations", false),
         ("heading_marker", "markdown_headings", true),
@@ -216,7 +266,10 @@ fn outline_distinguishes_text_only_formats_from_empty_supported_code() -> Result
         assert_citation(&fixture, BASE, hit)?;
         let outline = fixture.json(BASE, &["outline", handle(hit), "--json"])?;
         assert_eq!(outline["capability"], capability);
-        assert!(array(&outline, "declarations").is_empty());
+        assert_eq!(
+            array(&outline, "declarations").is_empty(),
+            query != "python_marker"
+        );
         assert_eq!(outline["limitation"].is_string(), limited);
         let output = fixture.success(BASE, &["outline", handle(hit)], "")?;
         if limited {

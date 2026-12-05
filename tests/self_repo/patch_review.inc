@@ -30,7 +30,7 @@ fn review_parallel_encoding_change_and_find_its_callers() -> Result<()> {
     let used = review["used_tokens"]
         .as_u64()
         .context("missing token count")?;
-    let threshold = source_line(&root, "src/search_model.rs", "if texts.len() < 8")?;
+    let threshold = source_line(&root, "src/search_model.rs", "    if texts.len() < 8 {")?;
     let passages = array(&review, "sources");
     let changed = passages
         .iter()
@@ -61,21 +61,14 @@ fn review_parallel_encoding_change_and_find_its_callers() -> Result<()> {
         impact["ambiguous"] == false,
         "ambiguous impact target: {impact}"
     );
-    for (path, call) in [
-        ("src/lib.rs", "search_model::ordered_batch(texts,"),
-        (
-            "src/search_model.rs",
-            "ordered_batch(texts, |text| self.embed(text))",
-        ),
-    ] {
-        let line = source_line(&root, path, call)?;
-        let hit = array(&impact, "files")
-            .iter()
-            .flat_map(|f| array(f, "callers"))
-            .find(|h| covers(h, &root.join(path), line))
-            .with_context(|| format!("impact missed {path}:{line} in five results: {impact}"))?;
-        assert_citation(&fixture, BASE, hit)?;
-        println!("Verified direct caller {} at {path}:{line}", hit["symbol"]);
-    }
+    let path = "src/lib.rs";
+    let line = source_line(&root, path, "search_model::ordered_batch(texts,")?;
+    let hit = array(&impact, "files")
+        .iter()
+        .flat_map(|f| array(f, "callers"))
+        .find(|h| covers(h, &root.join(path), line))
+        .with_context(|| format!("impact missed {path}:{line} in five results: {impact}"))?;
+    assert_citation(&fixture, BASE, hit)?;
+    println!("Verified direct caller {} at {path}:{line}", hit["symbol"]);
     Ok(())
 }

@@ -1,0 +1,20 @@
+[Unit]
+Description=Semlar local embedding server
+Documentation=https://github.com/dotcommander/semlar
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/semlar --no-interaction serve --preload --host 127.0.0.1 --port 8787
+WorkingDirectory=%h
+Environment=XDG_DATA_HOME=%h/.local/share
+Environment=SEMLAR_MODEL=potion-base-32M
+Environment=SEMLAR_MODEL_DIR=%h/.local/share/sem-rs/models/potion-base-32M
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+KillSignal=SIGTERM
+UMask=0077
+
+[Install]
+WantedBy=default.target

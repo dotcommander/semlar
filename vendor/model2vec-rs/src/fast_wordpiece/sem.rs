@@ -55,7 +55,8 @@ fn isolated(c: char) -> bool {
 
 // The compatibility tokenizer orders literal hits across the complete input.
 pub(crate) fn contains_literal(text: &str) -> bool {
-    text.match_indices('[').any(|(at, _)| starts_literal(&text[at..]))
+    text.match_indices('[')
+        .any(|(at, _)| starts_literal(&text[at..]))
 }
 
 impl FastWordPiece {

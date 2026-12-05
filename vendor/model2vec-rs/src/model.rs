@@ -144,7 +144,8 @@ impl LoadedTokenizer {
                 median_token_length,
             });
         }
-        let tokenizer = Tokenizer::from_bytes(bytes).map_err(|e| anyhow!("failed to load tokenizer: {e}"))?;
+        let tokenizer =
+            Tokenizer::from_bytes(bytes).map_err(|e| anyhow!("failed to load tokenizer: {e}"))?;
         Self::from_tokenizer(tokenizer)
     }
 }
@@ -162,7 +163,12 @@ fn compute_metadata(tokenizer: &Tokenizer) -> Result<(usize, Option<usize>, usiz
     let median_token_length = median_token_length(vocab.keys().map(String::as_str));
     let id_bound = vocab
         .values()
-        .chain(tokenizer.get_added_vocabulary().get_added_tokens_decoder().keys())
+        .chain(
+            tokenizer
+                .get_added_vocabulary()
+                .get_added_tokens_decoder()
+                .keys(),
+        )
         .max()
         .map_or(0, |&id| id as usize + 1);
 
@@ -220,7 +226,11 @@ fn layout_candidates<T: Copy>(base: T, subfolder: T, parent: T) -> [(T, T, &'sta
 }
 
 fn decode_f32(raw: &[u8]) -> Vec<f32> {
-    raw.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect()
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
+        .collect()
 }
 
 fn decode_f16(raw: &[u8]) -> Vec<f32> {
@@ -237,7 +247,11 @@ fn decode_f16(raw: &[u8]) -> Vec<f32> {
     out
 }
 
-fn match_local_layout(config_base: &Path, model_base: &Path, config_file: &str) -> Option<ModelFiles> {
+fn match_local_layout(
+    config_base: &Path,
+    model_base: &Path,
+    config_file: &str,
+) -> Option<ModelFiles> {
     let config = config_base.join(config_file);
     let tokenizer = model_base.join("tokenizer.json");
     let model = model_base.join("model.safetensors");
@@ -309,7 +323,9 @@ fn resolve_local_model_files(folder: &Path) -> Option<ModelFiles> {
     let subfolder = folder.join("0_StaticEmbedding");
     layout_candidates(Some(folder), Some(subfolder.as_path()), folder.parent())
         .into_iter()
-        .find_map(|(config_base, model_base, config_file)| match_local_layout(config_base?, model_base?, config_file))
+        .find_map(|(config_base, model_base, config_file)| {
+            match_local_layout(config_base?, model_base?, config_file)
+        })
 }
 
 #[cfg(all(feature = "hf-hub", not(feature = "local-only")))]
@@ -321,7 +337,9 @@ fn resolve_hub_model_files(repo: &ApiRepo, prefix: &str) -> Result<ModelFiles> {
         _ => String::new(),
     };
 
-    for (config_prefix, model_prefix, config_file) in layout_candidates(prefix, sub_prefix.as_str(), parent.as_str()) {
+    for (config_prefix, model_prefix, config_file) in
+        layout_candidates(prefix, sub_prefix.as_str(), parent.as_str())
+    {
         if let Some(files) = match_hub_layout(repo, config_prefix, model_prefix, config_file)? {
             return Ok(files);
         }
@@ -346,7 +364,12 @@ impl StaticModel {
         C: AsRef<[u8]>,
     {
         let tokenizer = LoadedTokenizer::from_bytes(tokenizer_bytes.as_ref())?;
-        Self::from_loaded_bytes(tokenizer, model_bytes.as_ref(), config_bytes.as_ref(), normalize)
+        Self::from_loaded_bytes(
+            tokenizer,
+            model_bytes.as_ref(),
+            config_bytes.as_ref(),
+            normalize,
+        )
     }
 
     fn from_loaded_bytes(
@@ -355,8 +378,12 @@ impl StaticModel {
         config_bytes: &[u8],
         normalize: Option<bool>,
     ) -> Result<Self> {
-        let cfg: Value = serde_json::from_slice(config_bytes).context("failed to parse config.json")?;
-        let cfg_norm = cfg.get("normalize").and_then(Value::as_bool).unwrap_or(true);
+        let cfg: Value =
+            serde_json::from_slice(config_bytes).context("failed to parse config.json")?;
+        let cfg_norm = cfg
+            .get("normalize")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let normalize = normalize.unwrap_or(cfg_norm);
         let max_length = match cfg.get("max_length") {
             None => Some(DEFAULT_MAX_LENGTH),
@@ -377,7 +404,10 @@ impl StaticModel {
             .or_else(|_| safet.tensor("embedding.weight"))
             .context("embeddings tensor not found")?;
 
-        let [rows, cols]: [usize; 2] = tensor.shape().try_into().context("embedding tensor is not 2-D")?;
+        let [rows, cols]: [usize; 2] = tensor
+            .shape()
+            .try_into()
+            .context("embedding tensor is not 2-D")?;
         let raw = tensor.data();
         let embeddings = match tensor.dtype() {
             Dtype::F32 => Embeddings::F32(Storage::Owned(decode_f32(raw))),
@@ -436,7 +466,8 @@ impl StaticModel {
         subfolder: Option<&str>,
     ) -> Result<Self> {
         let files = resolve_model_files(repo_or_path, token, subfolder)?;
-        let tokenizer_bytes = fs::read(&files.tokenizer).context("failed to read tokenizer.json")?;
+        let tokenizer_bytes =
+            fs::read(&files.tokenizer).context("failed to read tokenizer.json")?;
         let model_bytes = fs::read(&files.model).context("failed to read model.safetensors")?;
         let config_bytes = fs::read(&files.config).context("failed to read config.json")?;
         Self::from_bytes(tokenizer_bytes, model_bytes, config_bytes, normalize)
@@ -647,10 +678,26 @@ impl StaticModel {
                 cols
             ));
         }
+        if let Embeddings::F32(table) = &embeddings {
+            if table.iter().any(|value| !value.is_finite()) {
+                return Err(anyhow!("embeddings contain nonfinite values"));
+            }
+        }
+        if weights
+            .as_deref()
+            .is_some_and(|weights| weights.iter().any(|value| !value.is_finite()))
+        {
+            return Err(anyhow!("weights contain nonfinite values"));
+        }
         let tokens = tokenizer.id_bound;
         match token_mapping.as_deref() {
             Some(mapping) => {
-                if let Some((tok, row)) = mapping.iter().take(tokens).enumerate().find(|&(_, &row)| row >= rows) {
+                if let Some((tok, row)) = mapping
+                    .iter()
+                    .take(tokens)
+                    .enumerate()
+                    .find(|&(_, &row)| row >= rows)
+                {
                     return Err(anyhow!(
                         "token_mapping maps token {tok} to row {row}, but embeddings has {rows} rows"
                     ));
@@ -697,7 +744,8 @@ impl StaticModel {
         };
         let per_column = self.inner.token_mapping.is_none() || self.inner.weights.is_none();
         let (data, scales, shifts) = if per_column {
-            let (data, scales, shifts) = quantize_columns(table, self.inner.dim, self.inner.weights.as_deref());
+            let (data, scales, shifts) =
+                quantize_columns(table, self.inner.dim, self.inner.weights.as_deref());
             (data, scales, Some(shifts))
         } else {
             let (data, scales) = quantize_rows(table, self.inner.dim);
@@ -843,6 +891,63 @@ impl StaticModel {
         Ok(out)
     }
 
+    /// Encode one input and retain its original token count. Framed compatibility,
+    /// native explicit limits and the legacy character estimate each keep their
+    /// original pooling policy.
+    pub fn encode_counted(
+        &self,
+        text: &str,
+        framing: Option<(u32, u32)>,
+        limit: Option<usize>,
+        character_estimate: bool,
+    ) -> Result<(Vec<f32>, usize, bool)> {
+        let mut out = vec![0.0; self.dim()];
+        if let Some((start, end)) = framing {
+            let ids = self.wordpiece_framed_ids(text, start, end, usize::MAX)?;
+            let original = ids.len().saturating_sub(2);
+            self.pool_ids(&ids, limit, self.normalize(), &mut out);
+            return Ok((out, original, limit.is_some_and(|n| ids.len() > n)));
+        }
+        let clipped = if character_estimate {
+            limit.map_or(text, |n| {
+                Self::truncate_str(text, n, self.inner.tokenizer.median_token_length)
+            })
+        } else {
+            text
+        };
+        let (ids, original) = match &self.inner.tokenizer.tokenization {
+            Tokenization::WordPiece(wp) if clipped.len() < text.len() => {
+                wp.encode_prefix_counted(text, clipped.len())
+            }
+            _ => {
+                let ids = self.token_ids(text)?;
+                let original = ids.len();
+                (ids, original)
+            }
+        };
+        let truncated = clipped.len() < text.len() || limit.is_some_and(|n| ids.len() > n);
+        self.pool_ids(&ids, limit, self.normalize(), &mut out);
+        Ok((out, original, truncated))
+    }
+
+    /// Full native token IDs for every supported local Model2Vec tokenizer.
+    pub fn token_ids(&self, text: &str) -> Result<Vec<u32>> {
+        match &self.inner.tokenizer.tokenization {
+            Tokenization::WordPiece(wp) => {
+                let mut ids = Vec::new();
+                wp.encode_ids_into(text, &mut ids);
+                Ok(ids)
+            }
+            Tokenization::Unigram(tokenizer, unigram) => unigram
+                .encode_ids(tokenizer, text)
+                .map_err(|error| anyhow!("tokenizing input: {error}")),
+            Tokenization::Crate(tokenizer) => tokenizer
+                .encode_fast(text, false)
+                .map(|encoding| encoding.get_ids().to_vec())
+                .map_err(|error| anyhow!("tokenizing input: {error}")),
+        }
+    }
+
     /// Default encode: the model's `max_length`, all sentences in one batch
     pub fn encode(&self, sentences: &[String]) -> Vec<Vec<f32>> {
         self.encode_with_args(sentences, self.max_length, sentences.len().max(1), None)
@@ -868,7 +973,11 @@ impl StaticModel {
         let dim = self.inner.dim;
         let normalize = normalize.unwrap_or(self.inner.normalize);
         let mut out = vec![0.0_f32; sentences.len() * dim];
-        let mut jobs: Vec<(&str, &mut [f32])> = sentences.iter().map(String::as_str).zip(out.chunks_mut(dim)).collect();
+        let mut jobs: Vec<(&str, &mut [f32])> = sentences
+            .iter()
+            .map(String::as_str)
+            .zip(out.chunks_mut(dim))
+            .collect();
         jobs.maybe_par_iter_mut()
             .for_each(|(text, row)| self.encode_into(text, max_length, normalize, row));
         out
@@ -928,7 +1037,9 @@ impl StaticModel {
                 self.pool_ids(&ids, max_length, normalize, out)
             }
             Tokenization::Crate(tokenizer) => {
-                let encoding = tokenizer.encode_fast(text, false).expect("tokenization failed");
+                let encoding = tokenizer
+                    .encode_fast(text, false)
+                    .expect("tokenization failed");
                 self.pool_ids(encoding.get_ids(), max_length, normalize, out)
             }
         }
@@ -995,7 +1106,12 @@ impl StaticModel {
     }
 
     /// Weighted row sum for a compile-time embedding dimension.
-    fn sum_rows_fixed<T: Copy, const D: usize>(&self, table: &[T], ids: &[u32], out: &mut [f32]) -> usize
+    fn sum_rows_fixed<T: Copy, const D: usize>(
+        &self,
+        table: &[T],
+        ids: &[u32],
+        out: &mut [f32],
+    ) -> usize
     where
         f32: From<T>,
     {
@@ -1068,7 +1184,12 @@ impl StaticModel {
     }
 
     /// Integer row sum for a compile-time embedding dimension.
-    fn sum_rows_int_fixed<const D: usize>(&self, table: &[i8], ids: &[u32], out: &mut [f32]) -> usize {
+    fn sum_rows_int_fixed<const D: usize>(
+        &self,
+        table: &[i8],
+        ids: &[u32],
+        out: &mut [f32],
+    ) -> usize {
         let mut acc = [0_i32; D];
         let cnt = self.sum_rows_int_blocked(table, ids, &mut acc);
         widen_add(out, &acc);
@@ -1157,7 +1278,12 @@ impl StaticModel {
     /// Call `f` with the embedding row and scale (token weight times row
     /// scale) of every non-unk token; returns the number of rows visited.
     #[inline(always)]
-    fn for_each_row<'t, T>(&self, table: &'t [T], ids: &[u32], mut f: impl FnMut(&'t [T], f32)) -> usize {
+    fn for_each_row<'t, T>(
+        &self,
+        table: &'t [T],
+        ids: &[u32],
+        mut f: impl FnMut(&'t [T], f32),
+    ) -> usize {
         let model = &self.inner;
         let dim = model.dim;
         let mut cnt = 0;
@@ -1180,8 +1306,16 @@ impl StaticModel {
             }
             (mapping, weights, row_scales) => {
                 for tok in tokens {
-                    let row_idx = mapping.as_ref().and_then(|m| m.get(tok)).copied().unwrap_or(tok);
-                    let mut scale = weights.as_ref().and_then(|w| w.get(tok)).copied().unwrap_or(1.0);
+                    let row_idx = mapping
+                        .as_ref()
+                        .and_then(|m| m.get(tok))
+                        .copied()
+                        .unwrap_or(tok);
+                    let mut scale = weights
+                        .as_ref()
+                        .and_then(|w| w.get(tok))
+                        .copied()
+                        .unwrap_or(1.0);
                     if let Some(row_scales) = row_scales {
                         scale *= row_scales[row_idx];
                     }
@@ -1298,7 +1432,11 @@ fn widen_add(out: &mut [f32], acc: &[i32]) {
 /// per column and a power-of-two scale per row: `x[i][j]` is stored as
 /// `q[i][j] * 2^(shift[i] - MAX_SHIFT) * col_scale[j]`, with `q` in
 /// [-127, 127] and `shift[i]` in [0, MAX_SHIFT].
-fn quantize_columns(table: &[f32], dim: usize, weights: Option<&[f32]>) -> (Vec<i8>, Vec<f32>, Vec<u8>) {
+fn quantize_columns(
+    table: &[f32],
+    dim: usize,
+    weights: Option<&[f32]>,
+) -> (Vec<i8>, Vec<f32>, Vec<u8>) {
     let dim = dim.max(1);
     let weight = |row: usize| weights.and_then(|w| w.get(row)).copied().unwrap_or(1.0);
     let mut col_max = vec![0.0_f32; dim];
@@ -1313,7 +1451,13 @@ fn quantize_columns(table: &[f32], dim: usize, weights: Option<&[f32]>) -> (Vec<
     let mut shifts = Vec::with_capacity(table.len() / dim);
     for (i, row) in table.chunks_exact(dim).enumerate() {
         let w = weight(i);
-        let units = |v: f32, u: f32| if u > 0.0 { f64::from(v * w) / f64::from(u) } else { 0.0 };
+        let units = |v: f32, u: f32| {
+            if u > 0.0 {
+                f64::from(v * w) / f64::from(u)
+            } else {
+                0.0
+            }
+        };
         let peak = row
             .iter()
             .zip(&unit)
@@ -1345,7 +1489,10 @@ fn quantize_rows(table: &[f32], dim: usize) -> (Vec<i8>, Vec<f32>) {
         let max = row.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
         let scale = max / 127.0;
         if scale > 0.0 {
-            data.extend(row.iter().map(|&v| (v / scale).round().clamp(-127.0, 127.0) as i8));
+            data.extend(
+                row.iter()
+                    .map(|&v| (v / scale).round().clamp(-127.0, 127.0) as i8),
+            );
         } else {
             data.extend(std::iter::repeat_n(0, row.len()));
         }
@@ -1364,7 +1511,9 @@ fn resolve_model_files<P: AsRef<Path>>(
 
     let base = repo_or_path.as_ref();
     if base.exists() {
-        let folder = subfolder.map(|s| base.join(s)).unwrap_or_else(|| base.to_path_buf());
+        let folder = subfolder
+            .map(|s| base.join(s))
+            .unwrap_or_else(|| base.to_path_buf());
         return resolve_local_model_files(&folder).ok_or_else(|| {
             anyhow!(
                 "no valid model layout found in {folder:?}. \
@@ -1376,7 +1525,11 @@ fn resolve_model_files<P: AsRef<Path>>(
 
     #[cfg(all(feature = "hf-hub", not(feature = "local-only")))]
     {
-        download_model_files(repo_or_path.as_ref().to_string_lossy().as_ref(), token, subfolder)
+        download_model_files(
+            repo_or_path.as_ref().to_string_lossy().as_ref(),
+            token,
+            subfolder,
+        )
     }
     #[cfg(feature = "local-only")]
     {
@@ -1393,7 +1546,11 @@ fn resolve_model_files<P: AsRef<Path>>(
 }
 
 #[cfg(all(feature = "hf-hub", not(feature = "local-only")))]
-fn download_model_files(repo_id: &str, token: Option<&str>, subfolder: Option<&str>) -> Result<ModelFiles> {
+fn download_model_files(
+    repo_id: &str,
+    token: Option<&str>,
+    subfolder: Option<&str>,
+) -> Result<ModelFiles> {
     let api = match token {
         Some(token) => ApiBuilder::new().with_token(Some(token.to_owned())).build(),
         None => Api::new(),
@@ -1401,16 +1558,20 @@ fn download_model_files(repo_id: &str, token: Option<&str>, subfolder: Option<&s
     .context("hf-hub API init failed")?;
     let repo = api.model(repo_id.to_owned());
     let prefix = subfolder.map(|s| format!("{s}/")).unwrap_or_default();
-    resolve_hub_model_files(&repo, &prefix).with_context(|| format!("could not load '{repo_id}' from HuggingFace Hub"))
+    resolve_hub_model_files(&repo, &prefix)
+        .with_context(|| format!("could not load '{repo_id}' from HuggingFace Hub"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Embeddings, SharedSlice, StaticModel, Storage, Tokenization, decode_token_mapping};
+    use super::{
+        Embeddings, SharedSlice, StaticModel, Storage, Tokenization, decode_token_mapping,
+    };
     use safetensors::tensor::Dtype;
     use std::sync::Arc;
     use tokenizers::{
-        PaddingParams, PaddingStrategy, Tokenizer, TruncationParams, pre_tokenizers::whitespace::Whitespace,
+        PaddingParams, PaddingStrategy, Tokenizer, TruncationParams,
+        pre_tokenizers::whitespace::Whitespace,
     };
 
     #[test]
@@ -1424,8 +1585,14 @@ mod tests {
             .flat_map(|value| value.to_le_bytes())
             .collect::<Vec<_>>();
 
-        assert_eq!(decode_token_mapping(Dtype::I32, &i32_raw).unwrap(), vec![1, 2, 3]);
-        assert_eq!(decode_token_mapping(Dtype::I64, &i64_raw).unwrap(), vec![4, 5, 6]);
+        assert_eq!(
+            decode_token_mapping(Dtype::I32, &i32_raw).unwrap(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            decode_token_mapping(Dtype::I64, &i64_raw).unwrap(),
+            vec![4, 5, 6]
+        );
     }
 
     #[test]
@@ -1437,9 +1604,14 @@ mod tests {
     #[test]
     fn int8_models_keep_i8_storage() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-        let int8 = StaticModel::from_pretrained(format!("{dir}/test-model-int8"), None, None, None).unwrap();
-        assert!(matches!(&int8.inner.embeddings, Embeddings::I8(Storage::Owned(t)) if t.len() == 29528 * 2));
-        let f32_model = StaticModel::from_pretrained(format!("{dir}/test-model-float32"), None, None, None).unwrap();
+        let int8 = StaticModel::from_pretrained(format!("{dir}/test-model-int8"), None, None, None)
+            .unwrap();
+        assert!(
+            matches!(&int8.inner.embeddings, Embeddings::I8(Storage::Owned(t)) if t.len() == 29528 * 2)
+        );
+        let f32_model =
+            StaticModel::from_pretrained(format!("{dir}/test-model-float32"), None, None, None)
+                .unwrap();
         assert!(matches!(&f32_model.inner.embeddings, Embeddings::F32(_)));
     }
 
@@ -1468,7 +1640,10 @@ mod tests {
         };
         assert!(matches!(stored, Storage::Shared(_)));
         assert_eq!(stored.as_ptr(), table.as_ptr());
-        assert_eq!(model.inner.weights.as_deref().unwrap().as_ptr(), weights.as_ptr());
+        assert_eq!(
+            model.inner.weights.as_deref().unwrap().as_ptr(),
+            weights.as_ptr()
+        );
         assert_eq!(Arc::strong_count(&table), 2);
         drop(model);
         assert_eq!(Arc::strong_count(&table), 1);
@@ -1513,7 +1688,10 @@ mod tests {
                 continue;
             }
             let row = inner.token_mapping.as_ref().map_or(tok, |m| m[tok]);
-            for (a, &q) in acc.iter_mut().zip(&table[row * inner.dim..(row + 1) * inner.dim]) {
+            for (a, &q) in acc
+                .iter_mut()
+                .zip(&table[row * inner.dim..(row + 1) * inner.dim])
+            {
                 *a += i64::from(q) << shifts[row];
             }
             cnt += 1;
@@ -1544,13 +1722,25 @@ mod tests {
             let unk = inner.tokenizer.unk_token_id.unwrap() as u32;
             for len in [0, 1, 7, 8, 9, 63, 500] {
                 let ids: Vec<u32> = (0..len)
-                    .map(|i| if i % 11 == 3 { unk } else { (i * 7919 % vocab) as u32 })
+                    .map(|i| {
+                        if i % 11 == 3 {
+                            unk
+                        } else {
+                            (i * 7919 % vocab) as u32
+                        }
+                    })
                     .collect();
                 let mut got = vec![0.0; dim];
                 model.pool_ids(&ids, None, false, &mut got);
                 let want = reference_int_sum(&model, &ids);
-                let same = got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
-                assert!(same, "dim={dim} weights={weights} mapping={mapping} len={len}");
+                let same = got
+                    .iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(
+                    same,
+                    "dim={dim} weights={weights} mapping={mapping} len={len}"
+                );
             }
         }
     }
@@ -1564,7 +1754,9 @@ mod tests {
         };
         let shifts = inner.row_shifts.as_ref().unwrap();
         let row = (0..inner.embeddings.len() / 64)
-            .find(|&r| shifts[r] == super::MAX_SHIFT as u8 && Some(r) != inner.tokenizer.unk_token_id)
+            .find(|&r| {
+                shifts[r] == super::MAX_SHIFT as u8 && Some(r) != inner.tokenizer.unk_token_id
+            })
             .unwrap();
         let ids = vec![row as u32; 3 << 20];
         let mut got = vec![0.0; 64];
@@ -1572,7 +1764,10 @@ mod tests {
         let scales = inner.col_scales.as_ref().unwrap();
         for j in 0..64 {
             let want = f64::from(table[row * 64 + j]) * 16.0 * f64::from(scales[j]);
-            assert!((f64::from(got[j]) - want).abs() <= want.abs() * 1e-5, "column {j}");
+            assert!(
+                (f64::from(got[j]) - want).abs() <= want.abs() * 1e-5,
+                "column {j}"
+            );
         }
     }
 
@@ -1584,7 +1779,9 @@ mod tests {
         );
         let tokenizer = Tokenizer::from_file(path).unwrap();
         let rows = tokenizer.get_vocab_size(true);
-        let model = StaticModel::from_owned_i8(tokenizer, vec![-128; rows * 2], rows, 2, false, None, None).unwrap();
+        let model =
+            StaticModel::from_owned_i8(tokenizer, vec![-128; rows * 2], rows, 2, false, None, None)
+                .unwrap();
         let unk = model.inner.tokenizer.unk_token_id;
         let tok = (0..rows).find(|&t| Some(t) != unk).unwrap() as u32;
         let mut got = vec![0.0; 2];
@@ -1595,12 +1792,20 @@ mod tests {
     #[test]
     fn quantize_int8_replaces_f32_storage() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-        let model = StaticModel::from_pretrained(format!("{dir}/test-model-vocab-quantized"), None, None, None)
-            .unwrap()
-            .quantize_int8();
+        let model = StaticModel::from_pretrained(
+            format!("{dir}/test-model-vocab-quantized"),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .quantize_int8();
         let inner = &model.inner;
         let rows = inner.embeddings.len() / inner.dim;
-        assert!(matches!(&inner.embeddings, Embeddings::I8(Storage::Owned(_))));
+        assert!(matches!(
+            &inner.embeddings,
+            Embeddings::I8(Storage::Owned(_))
+        ));
         assert_eq!(inner.row_scales.as_ref().map(Vec::len), Some(rows));
         assert_eq!(inner.weights.is_none(), inner.token_mapping.is_none());
     }
@@ -1627,7 +1832,9 @@ mod tests {
 
         let rows = plain.get_vocab_size(false);
         let embeddings: Vec<f32> = (0..rows * 2).map(|i| (i % 97) as f32).collect();
-        let load = |tok| StaticModel::from_owned(tok, embeddings.clone(), rows, 2, false, None, None).unwrap();
+        let load = |tok| {
+            StaticModel::from_owned(tok, embeddings.clone(), rows, 2, false, None, None).unwrap()
+        };
         let (plain, configured) = (load(plain), load(configured));
         assert!(matches!(
             configured.inner.tokenizer.tokenization,
@@ -1645,7 +1852,10 @@ mod tests {
             "/tests/fixtures/test-model-int8/tokenizer.json"
         );
         let tok = Tokenizer::from_file(path).unwrap();
-        assert!(StaticModel::from_owned(tok, Vec::new(), usize::MAX / 2 + 1, 2, false, None, None).is_err());
+        assert!(
+            StaticModel::from_owned(tok, Vec::new(), usize::MAX / 2 + 1, 2, false, None, None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1657,7 +1867,15 @@ mod tests {
         let tok = Tokenizer::from_file(path).unwrap();
         let vocab = tok.get_vocab_size(true);
         let build = |rows: usize, mapping: Option<Vec<usize>>| {
-            StaticModel::from_owned(tok.clone(), vec![0.0; rows * 2], rows, 2, false, None, mapping)
+            StaticModel::from_owned(
+                tok.clone(),
+                vec![0.0; rows * 2],
+                rows,
+                2,
+                false,
+                None,
+                mapping,
+            )
         };
         assert!(build(vocab, None).is_ok());
         assert!(build(vocab - 1, None).is_err());
@@ -1669,7 +1887,10 @@ mod tests {
 
     #[test]
     fn added_tokens_outside_the_table_are_rejected() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test-model-float32");
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/test-model-float32"
+        );
         let read = |name: &str| std::fs::read(format!("{dir}/{name}")).unwrap();
         let mut json: serde_json::Value = serde_json::from_slice(&read("tokenizer.json")).unwrap();
         let added = json["added_tokens"].as_array_mut().unwrap();
@@ -1678,7 +1899,13 @@ mod tests {
         added.push(extra);
         let tokenizer = json.to_string();
         assert!(super::FastWordPiece::from_json(tokenizer.as_bytes()).is_some());
-        let err = StaticModel::from_bytes(tokenizer, read("model.safetensors"), read("config.json"), None).unwrap_err();
+        let err = StaticModel::from_bytes(
+            tokenizer,
+            read("model.safetensors"),
+            read("config.json"),
+            None,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("but the tokenizer has"), "{err}");
     }
 }

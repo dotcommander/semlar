@@ -13,6 +13,7 @@ use std::{
     ops::Range,
     path::{Component, Path, PathBuf},
     sync::Arc,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Debug, Serialize)]
@@ -24,8 +25,12 @@ pub struct ReviewResult {
     pub patch_sources: Vec<PatchEvidence>,
     pub unmatched_hunks: Vec<UnmatchedHunk>,
     pub used_tokens: usize,
+    pub tokenizer: Option<String>,
     pub budget: usize,
     pub omitted_sources: usize,
+    /// True when optional lookup stopped before all candidates were inspected.
+    pub omitted_sources_is_lower_bound: bool,
+    pub optional_rows_inspected: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -115,7 +120,14 @@ pub(super) struct Hunk {
 struct ChangedLine {
     number: usize,
     columns: Range<usize>,
-    whole_line_addition: bool,
+    kind: EditKind,
+}
+
+#[derive(Debug)]
+enum EditKind {
+    Addition,
+    ReplacementStart(String),
+    ReplacementContinuation,
 }
 
 struct IndexedPassage {
@@ -140,7 +152,6 @@ struct FileReview {
 
 struct FileOutline {
     declarations: Vec<(String, usize, i64)>,
-    tests: BTreeMap<String, Vec<i64>>,
 }
 
 impl FileOutline {
@@ -148,7 +159,7 @@ impl FileOutline {
         let root = file.root.as_str();
         let path = file.path.as_str();
         let mut declarations = Vec::new();
-        let mut tests = BTreeMap::<_, Vec<_>>::new();
+
         for row in evidence::rows(
             tx,
             model,
@@ -160,23 +171,7 @@ impl FileOutline {
         {
             declarations.push((row.try_get(0)?, evidence::number(&row, 1)?, row.try_get(2)?));
         }
-        for row in evidence::rows(
-            tx,
-            model,
-            &include_str!("../evidence/test_rows.sql").replace("{columns}", "target,id"),
-            &[root.into(), path.into(), model.into()],
-        )
-        .await?
-        {
-            tests
-                .entry(row.try_get(0)?)
-                .or_default()
-                .push(row.try_get(1)?);
-        }
-        Ok(Self {
-            declarations,
-            tests,
-        })
+        Ok(Self { declarations })
     }
 }
 
@@ -225,7 +220,14 @@ pub async fn review_context(
     budget: usize,
     model: &SearchModel,
 ) -> laravel::Result<ReviewResult> {
-    let count = |text: &str| model.tokens(text);
+    let count_tokens = |text: &str| model.tokens(text);
+    let independent = |text: &str| model.independent_section(text);
+    let count = Counter {
+        count: &count_tokens,
+        independent: &independent,
+        bytes: false,
+        independent_context: AtomicBool::new(true),
+    };
     let hunks = parse(patch)?;
     let mut selected = render_patch(patch, &hunks, None, budget, &count)?;
     let indexed = enrich(
@@ -253,8 +255,11 @@ pub async fn review_context(
         patch_sources: selected.sources,
         unmatched_hunks: indexed.unmatched_hunks,
         used_tokens: indexed.used_tokens,
+        tokenizer: Some(format!("{}/wordpiece", model.name())),
         budget,
         omitted_sources: indexed.omitted_sources,
+        omitted_sources_is_lower_bound: indexed.omitted_sources_is_lower_bound,
+        optional_rows_inspected: indexed.optional_rows_inspected,
     })
 }
 
@@ -263,7 +268,9 @@ pub(super) struct IndexedReview {
     pub(super) hunks: Vec<HunkCoverage>,
     unmatched_hunks: Vec<UnmatchedHunk>,
     used_tokens: usize,
-    omitted_sources: usize,
+    pub(super) omitted_sources: usize,
+    pub(super) omitted_sources_is_lower_bound: bool,
+    pub(super) optional_rows_inspected: usize,
 }
 
 pub(super) async fn enrich(
@@ -273,7 +280,7 @@ pub(super) async fn enrich(
     budget: usize,
     model_name: &str,
     budget_unit: &str,
-    count: &(dyn Fn(&str) -> Result<usize> + Sync),
+    count: &Counter<'_>,
 ) -> laravel::Result<IndexedReview> {
     let table = store::passage_table(model_name)?;
     let requested = root
@@ -383,6 +390,8 @@ pub(super) async fn enrich(
     let mut selected = BTreeMap::<i64, usize>::new();
     let mut targets = BTreeSet::<(String, String, String, usize)>::new();
     let mut current_file: Option<FileReview> = None;
+    let mut inspected = 0;
+    let mut lookup_stopped = false;
     let mut direct_handles = vec![BTreeSet::new(); hunks.len()];
     for (i, (hunk, matching)) in hunks.iter().zip(&matches).enumerate() {
         let reject = |reason: &str| UnmatchedHunk {
@@ -502,82 +511,128 @@ pub(super) async fn enrich(
                     Priority::Declaration,
                     format!("declaration of changed symbol {symbol}"),
                 );
-                for test in outline.tests.get(symbol).into_iter().flatten() {
-                    add(
-                        &mut candidates,
-                        &mut selected,
-                        *test,
-                        Priority::Test,
-                        format!(
-                            "direct call-name evidence in test for {symbol} (syntactic; not resolved call graph)"
-                        ),
-                    );
-                }
             }
         }
     }
     drop(current_file);
     let mut sources = Vec::new();
-    for (root, path, symbol, declaration) in &targets {
-        if symbol.is_empty() {
-            continue;
-        }
-        let mut matches = evidence::RowBatches::open(
-            &mut tx,
-            model_name,
-            include_str!("related.sql"),
-            &[
-                root.as_str().into(),
-                symbol.as_str().into(),
-                model_name.into(),
-                path.as_str().into(),
-                (*declaration as i64).into(),
-            ],
-        )
-        .await?;
-        let caller_reason: Arc<str> =
-            format!("direct call-name evidence for {symbol} (syntactic; not resolved call graph)")
-                .into();
-        let mention_reason: Arc<str> =
-            format!("symbol mention of {symbol} (lexical; not resolved reference)").into();
-        let mut accepted = None;
-        loop {
-            let rows = matches.next(&mut tx).await?;
-            if rows.is_empty() {
-                break;
+    'optional: for priority in [Priority::Caller, Priority::Test, Priority::Mention] {
+        for (root, path, symbol, declaration) in &targets {
+            if symbol.is_empty() {
+                continue;
             }
-            for row in rows {
-                let id: i64 = row.try_get("id")?;
-                if accepted == Some(id)
-                    || !identifier_boundary(&row.try_get::<String>("before_char")?)
-                    || !identifier_boundary(&row.try_get::<String>("after_char")?)
-                {
-                    continue;
-                }
-                accepted = Some(id);
-                if row.try_get::<bool>("calls_target")? {
-                    add(
-                        &mut candidates,
-                        &mut selected,
-                        id,
-                        Priority::Caller,
-                        caller_reason.clone(),
-                    );
-                }
-                add(
-                    &mut candidates,
-                    &mut selected,
-                    id,
-                    Priority::Mention,
-                    mention_reason.clone(),
+            if inspected == OPTIONAL_INSPECTION_LIMIT {
+                lookup_stopped = true;
+                break 'optional;
+            }
+            let test_sql;
+            let related_sql;
+            let (sql, bindings) = if priority == Priority::Test {
+                test_sql = format!(
+                    "SELECT id,TRUE AS calls_target,'' AS before_char,'' AS after_char FROM ({}) tests WHERE target=$4 ORDER BY path,declaration_line,start_line,id",
+                    include_str!("../evidence/test_rows.sql")
+                        .replace("{columns}", "target,id,path,declaration_line,start_line")
                 );
+                (
+                    test_sql.as_str(),
+                    vec![
+                        root.as_str().into(),
+                        path.as_str().into(),
+                        model_name.into(),
+                        symbol.as_str().into(),
+                    ],
+                )
+            } else {
+                related_sql = format!(
+                    "SELECT * FROM ({}) related WHERE {}calls_target ORDER BY path,start_line,end_line,id",
+                    include_str!("related.sql"),
+                    if priority == Priority::Caller {
+                        ""
+                    } else {
+                        "NOT "
+                    }
+                );
+                (
+                    related_sql.as_str(),
+                    vec![
+                        root.as_str().into(),
+                        symbol.as_str().into(),
+                        model_name.into(),
+                        path.as_str().into(),
+                        (*declaration as i64).into(),
+                    ],
+                )
+            };
+            let mut matches = evidence::RowBatches::open(&mut tx, model_name, sql, &bindings).await?;
+            let caller_reason: Arc<str> = format!(
+                "direct call-name evidence for {symbol} (syntactic; not resolved call graph)"
+            )
+            .into();
+            let mention_reason: Arc<str> =
+                format!("symbol mention of {symbol} (lexical; not resolved reference)").into();
+            let mut accepted = None;
+            loop {
+                let remaining = OPTIONAL_INSPECTION_LIMIT - inspected;
+                if remaining == 0 {
+                    lookup_stopped = true;
+                    break;
+                }
+                let rows = matches.next_limit(&mut tx, remaining).await?;
+                if rows.is_empty() {
+                    break;
+                }
+                inspected += rows.len();
+                for row in rows {
+                    let id: i64 = row.try_get("id")?;
+                    if accepted == Some(id)
+                        || !identifier_boundary(&row.try_get::<String>("before_char")?)
+                        || !identifier_boundary(&row.try_get::<String>("after_char")?)
+                    {
+                        continue;
+                    }
+                    accepted = Some(id);
+                    if priority == Priority::Caller {
+                        add(
+                            &mut candidates,
+                            &mut selected,
+                            id,
+                            priority,
+                            caller_reason.clone(),
+                        );
+                        add(
+                            &mut candidates,
+                            &mut selected,
+                            id,
+                            Priority::Mention,
+                            mention_reason.clone(),
+                        );
+                    } else if priority == Priority::Test {
+                        add(
+                            &mut candidates,
+                            &mut selected,
+                            id,
+                            priority,
+                            format!(
+                                "direct call-name evidence in test for {symbol} (syntactic; not resolved call graph)"
+                            ),
+                        );
+                    } else {
+                        add(
+                            &mut candidates,
+                            &mut selected,
+                            id,
+                            priority,
+                            mention_reason.clone(),
+                        );
+                    }
+                }
             }
+            matches.close(&mut tx).await?;
         }
-        matches.close(&mut tx).await?;
     }
     let total = candidates.len();
     candidates.sort_by_key(|c| c.priority);
-    let mut used_tokens = count(&rendered_patch.context)?;
+    let mut used_tokens = (count.count)(&rendered_patch.context)?;
     for batch in candidates.chunks(evidence::ROW_BATCH_SIZE) {
         if used_tokens >= budget {
             break;
@@ -600,6 +655,7 @@ pub(super) async fn enrich(
                 &mut sources,
                 count,
                 budget,
+                used_tokens,
             )? {
                 used_tokens = tokens;
                 if used_tokens == budget {
@@ -654,13 +710,68 @@ pub(super) async fn enrich(
         });
     }
     let omitted_sources = total - sources.len() + (hunks.len() - rendered_patch.sources.len());
+    used_tokens = (count.count)(&rendered_patch.context)?;
+    crate::require!(
+        used_tokens <= budget,
+        "review accounting exceeded its budget"
+    );
     Ok(IndexedReview {
         sources,
         hunks: coverage,
         unmatched_hunks: unmatched,
         used_tokens,
         omitted_sources,
+        omitted_sources_is_lower_bound: lookup_stopped,
+        optional_rows_inspected: inspected,
     })
+}
+
+const OPTIONAL_INSPECTION_LIMIT: usize = 1_024;
+
+pub(super) struct Counter<'a> {
+    pub(super) count: &'a (dyn Fn(&str) -> Result<usize> + Sync),
+    pub(super) independent: &'a (dyn Fn(&str) -> bool + Sync),
+    pub(super) bytes: bool,
+    pub(super) independent_context: AtomicBool,
+}
+
+impl Counter<'_> {
+    fn append(
+        &self,
+        context: &mut String,
+        block: &str,
+        used: usize,
+        budget: usize,
+    ) -> Result<Option<usize>> {
+        let previous = context.len();
+        // Rendered blocks terminate at a blank line. Only a tokenizer-proven
+        // independent boundary permits adding token counts across that separator.
+        let independent_block = self.bytes || (self.independent)(block);
+        let independent_context = self.independent_context.load(Ordering::Relaxed);
+        let incremental = self.bytes || (independent_context && independent_block);
+        let next = if incremental {
+            used + (self.count)(block)?
+        } else {
+            context.push_str(block);
+            match (self.count)(context) {
+                Ok(next) => next,
+                Err(error) => {
+                    context.truncate(previous);
+                    return Err(error);
+                }
+            }
+        };
+        if next > budget {
+            context.truncate(previous);
+            return Ok(None);
+        }
+        if incremental {
+            context.push_str(block);
+        }
+        self.independent_context
+            .store(independent_context && independent_block, Ordering::Relaxed);
+        Ok(Some(next))
+    }
 }
 
 pub(super) struct RenderedPatch {
@@ -683,7 +794,7 @@ pub(super) fn render_patch(
     hunks: &[Hunk],
     question: Option<&str>,
     budget: usize,
-    count: &(dyn Fn(&str) -> Result<usize> + Sync),
+    count: &Counter<'_>,
 ) -> Result<RenderedPatch> {
     let digest = blake3::hash(patch.as_bytes());
     let mut context = String::new();
@@ -709,17 +820,22 @@ pub(super) fn render_patch(
             std::cmp::Reverse(matched.len())
         });
     }
+    let mut used = 0;
     for i in order {
         let source = PatchEvidence::new(patch, &digest, i + 1, &hunks[i]);
-        let proposed = format!(
-            "{context}### [{}] {} (supplied patch, hunk {})\n{}\n\n",
+        let block = format!(
+            "### [{}] {} (supplied patch, hunk {})\n{}\n\n",
             source.handle, source.path, source.hunk, source.text
         );
-        if count(&proposed)? <= budget {
-            context = proposed;
+        if let Some(next) = count.append(&mut context, &block, used, budget)? {
+            used = next;
             sources.push(source);
         }
     }
+    ensure!(
+        (count.count)(&context)? <= budget,
+        "review accounting exceeded its budget"
+    );
     Ok(RenderedPatch { context, sources })
 }
 
@@ -738,8 +854,9 @@ fn render_index(
     e: Evidence,
     context: &mut String,
     sources: &mut Vec<ReviewSource>,
-    count: &(dyn Fn(&str) -> Result<usize> + Sync),
+    count: &Counter<'_>,
     budget: usize,
+    used: usize,
 ) -> Result<Option<usize>> {
     let reasons: Vec<_> = candidate
         .reasons
@@ -757,12 +874,9 @@ fn render_index(
         reasons.join("; "),
         e.text
     );
-    let proposed = format!("{context}{block}");
-    let tokens = count(&proposed)?;
-    if tokens > budget {
+    let Some(tokens) = count.append(context, &block, used, budget)? else {
         return Ok(None);
-    }
-    *context = proposed;
+    };
     sources.push(ReviewSource {
         handle: e.handle,
         root: e.root,
@@ -872,12 +986,38 @@ fn verified_text(file: &File, passages: &[IndexedPassage]) -> Option<VerifiedTex
     // Reading is optional: committed passages remain usable if a working file
     // was removed or changed. A matching whole-file hash permits validating lines
     // outside indexed chunks (e.g. blank lines between declarations).
-    fs::read(&file.path)
-        .ok()
-        .filter(|bytes| blake3::hash(bytes).to_hex().as_str() == file.hash)
-        .and_then(|bytes| String::from_utf8(bytes).ok())
+    store::source_files::verified_text(Path::new(&file.root), Path::new(&file.path), &file.hash)
         .or_else(|| reconstructed_file(file, passages))
         .map(VerifiedText::new)
+}
+
+/// Compare the declaration head through its indexed symbol. A head found
+/// later on the old line identifies removed code before this declaration.
+fn old_declaration_column(
+    passage: &IndexedPassage,
+    hunk: &Hunk,
+    change: &ChangedLine,
+) -> Option<usize> {
+    let EditKind::ReplacementStart(old) = &change.kind else {
+        return None;
+    };
+    let old = old.trim_start_matches([' ', '\t']);
+    let symbol = passage.evidence.symbol.as_str();
+    if change.number != passage.declaration || symbol.is_empty() {
+        return None;
+    }
+    let new = hunk.expected[change.number - hunk.start]
+        .1
+        .trim_start_matches([' ', '\t']);
+    let is_identifier = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let (offset, _) = new.match_indices(symbol).find(|(start, _)| {
+        !new[..*start].ends_with(is_identifier)
+            && !new[*start + symbol.len()..].starts_with(is_identifier)
+    })?;
+    let head = &new[..offset + symbol.len()];
+    old.match_indices(head)
+        .find(|(start, _)| !old[*start + head.len()..].starts_with(is_identifier))
+        .map(|(start, _)| start)
 }
 
 /// Locate the edit within the excerpt that will actually be rendered. A line
@@ -899,24 +1039,32 @@ fn enclosing_passage<'a>(
     let mut found = None;
     for passage in candidates {
         let e = &passage.evidence;
+        let old_column = old_declaration_column(passage, hunk, change);
+        if old_column.is_some_and(|column| column > 0) {
+            continue;
+        }
+        let indentation =
+            !shared && (matches!(change.kind, EditKind::Addition) || old_column == Some(0));
         let contains = if let (Some(source), Some(bytes)) = (&review.verified, &passage.bytes) {
             if source.text.get(bytes.clone()) != Some(e.text.as_str()) {
                 return Err(if shared { AMBIGUOUS } else { MISSING });
             }
             let start = source.starts[line - 1];
             let mut edit = start + change.columns.start..start + change.columns.end;
-            if change.whole_line_addition
-                && !shared
+            if indentation
                 && edit.start < bytes.start
-                && bytes.start < edit.end
-                && source.text[edit.start..bytes.start]
-                    .bytes()
+                && source.text.as_bytes()[edit.start..bytes.start]
+                    .iter()
                     .all(|c| matches!(c, b' ' | b'\t'))
             {
+                // A shared whitespace suffix can leave the whole edit before
+                // the declaration, including a zero-width deletion.
                 edit.start = bytes.start;
+                edit.end = edit.end.max(bytes.start);
             }
             if edit.is_empty() {
-                bytes.start < edit.start && edit.end < bytes.end
+                (bytes.start < edit.start || (indentation && bytes.start == edit.start))
+                    && edit.end < bytes.end
             } else {
                 bytes.start <= edit.start && edit.end <= bytes.end
             }
@@ -929,7 +1077,7 @@ fn enclosing_passage<'a>(
             let expected = &hunk.expected[line - hunk.start].1;
             let excerpt = e.text.lines().nth(line - e.start_line);
             excerpt == Some(expected.as_str())
-                || (change.whole_line_addition
+                || (indentation
                     && excerpt.is_some_and(|part| {
                         !part.is_empty()
                             && expected.strip_suffix(part).is_some_and(|prefix| {
@@ -1067,15 +1215,19 @@ fn display_path<'a>(old: &str, new: &'a str, repeated_header: bool) -> &'a str {
     if recognized { relative } else { new }
 }
 
-/// Only a single removed/added pair gives an unambiguous line pairing. In
-/// larger replacement runs, require evidence for the whole new line instead.
+/// Keep the old declaration boundary even when replacement line counts differ.
+/// Only a single removed/added pair gives an unambiguous byte-level pairing;
+/// larger runs otherwise require evidence for each whole new line.
 fn finish_edit_run(hunk: &mut Hunk, first_change: usize, removed: &[&str]) {
     let changes = &mut hunk.changed[first_change..];
     if removed.is_empty() {
         for change in changes {
-            change.whole_line_addition = true;
+            change.kind = EditKind::Addition;
         }
         return;
+    }
+    if let (Some(old), Some(change)) = (removed.first(), changes.first_mut()) {
+        change.kind = EditKind::ReplacementStart((*old).to_owned());
     }
     let ([old], [change]) = (removed, changes) else {
         return;
@@ -1195,7 +1347,7 @@ pub(super) fn parse(patch: &str) -> Result<Vec<Hunk>> {
                             hunk.changed.push(ChangedLine {
                                 number,
                                 columns: 0..added.len(),
-                                whole_line_addition: false,
+                                kind: EditKind::ReplacementContinuation,
                             });
                         } else {
                             finish_edit_run(&mut hunk, first_change, &removed);
@@ -1271,6 +1423,54 @@ mod tests {
     }
 
     #[test]
+    fn independent_accounting_counts_each_block_once_and_checks_final_count() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let counted_bytes = |text: &str| {
+            calls.fetch_add(text.len(), std::sync::atomic::Ordering::Relaxed);
+            Ok(text.len())
+        };
+        let independent = |_: &str| true;
+        let counter = Counter {
+            count: &counted_bytes,
+            independent: &independent,
+            bytes: false,
+            independent_context: AtomicBool::new(true),
+        };
+        let patch = (0..100)
+            .map(|i| format!("--- a/f{i}.rs\n+++ b/f{i}.rs\n@@ -1 +1 @@\n-old\n+new\n"))
+            .collect::<String>();
+        let hunks = parse(&patch).unwrap();
+        let rendered = render_patch(&patch, &hunks, None, usize::MAX, &counter).unwrap();
+        assert_eq!(rendered.sources.len(), 100);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            rendered.context.len() * 2
+        );
+        let exact = render_patch(&patch, &hunks, None, rendered.context.len(), &counter).unwrap();
+        assert_eq!(exact.context, rendered.context);
+        let clipped =
+            render_patch(&patch, &hunks, None, rendered.context.len() - 1, &counter).unwrap();
+        assert_eq!(clipped.sources.len(), 99);
+    }
+
+    #[test]
+    fn dependent_sections_measure_the_combined_text() {
+        let count = |text: &str| Ok(text.matches("ab").count());
+        let independent = |_: &str| false;
+        let counter = Counter {
+            count: &count,
+            independent: &independent,
+            bytes: false,
+            independent_context: AtomicBool::new(true),
+        };
+        let mut context = "a".to_owned();
+        assert_eq!(counter.append(&mut context, "b", 0, 0).unwrap(), None);
+        assert_eq!(context, "a");
+        assert_eq!(counter.append(&mut context, "b", 0, 1).unwrap(), Some(1));
+        assert_eq!(context, "ab");
+    }
+
+    #[test]
     fn patch_citation_checks_full_digest_and_preserves_exact_hunk_bytes() {
         let body = "@@ -2 +2 @@\r\n-old\r\n+new\r\n\\ No newline at end of file";
         let patch = format!("--- a/f.py\r\n+++ b/f.py\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n{body}");
@@ -1293,8 +1493,54 @@ mod tests {
             changed: vec![ChangedLine {
                 number: line,
                 columns: 0..text.len(),
-                whole_line_addition: false,
+                kind: EditKind::ReplacementContinuation,
             }],
+        }
+    }
+
+    #[test]
+    fn replacement_runs_own_indentation_only_for_the_same_declaration() {
+        let cases = [
+            ("    fn work() {}", "fn work() {}", true),
+            ("  \tfn work() {}", "\t\tfn work() {}", true),
+            ("    preceding(); fn work() {}", "    fn work() {}", false),
+            ("    fn other() {} fn work() {}", "    fn work() {}", false),
+            ("    preceding();\nfn work() {}", "    fn work() {}", false),
+        ];
+        for (old, new, expected) in cases {
+            let removed = old
+                .lines()
+                .map(|line| format!("-{line}\n"))
+                .collect::<String>();
+            let added = new
+                .lines()
+                .map(|line| format!("+{line}\n"))
+                .collect::<String>();
+            let patch = format!(
+                "--- a/work.rs\n+++ b/work.rs\n@@ -1,{} +1,{} @@\n{removed}{added}",
+                old.lines().count(),
+                new.lines().count()
+            );
+            let hunks = parse(&patch).unwrap();
+            for offsets in [true, false] {
+                let mut passage = stored_passage(1, new.lines().count(), new.trim_start());
+                passage.evidence.symbol = "work".into();
+                passage.bytes = offsets.then_some(new.len() - new.trim_start().len()..new.len());
+                let review = FileReview {
+                    index: 0,
+                    passages: vec![passage],
+                    verified: Some(VerifiedText::new(format!("{new}\n"))),
+                    outline: None,
+                };
+                assert_eq!(
+                    hunks[0]
+                        .changed
+                        .iter()
+                        .all(|change| enclosing_passage(&review, &hunks[0], change).is_ok()),
+                    expected,
+                    "old={old:?}, new={new:?}, offsets={offsets}"
+                );
+            }
         }
     }
 
@@ -1402,11 +1648,12 @@ mod tests {
     #[test]
     fn matching_whole_file_hash_preserves_boundary_line_validation() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("worker.rs");
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("worker.rs");
         let indexed = "first\nlast";
         fs::write(&path, indexed).unwrap();
         let file = File {
-            root: dir.path().to_string_lossy().into_owned(),
+            root: root.to_string_lossy().into_owned(),
             path: path.to_string_lossy().into_owned(),
             hash: blake3::hash(indexed.as_bytes()).to_hex().to_string(),
         };

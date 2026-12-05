@@ -66,7 +66,10 @@ impl PieceTable {
     #[inline(always)]
     fn slot(&self, lo: u64, hi: u64) -> (usize, u8) {
         let h = (lo ^ hi.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((h >> self.shift) as usize, (h >> (self.shift - 7)) as u8 | 0x80)
+        (
+            (h >> self.shift) as usize,
+            (h >> (self.shift - 7)) as u8 | 0x80,
+        )
     }
 
     /// Token ID of the `len`-byte piece packed into `(lo, hi)`, whose bytes
@@ -100,7 +103,11 @@ impl PieceTable {
 /// Mask keeping the low `n <= 8` bytes of a `u64`.
 #[inline(always)]
 pub(crate) fn low_bytes(n: usize) -> u64 {
-    if n >= 8 { u64::MAX } else { (1u64 << (8 * n)) - 1 }
+    if n >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (8 * n)) - 1
+    }
 }
 
 /// The key of the first `len <= KEY_BYTES` bytes of `(lo, hi)`.
@@ -150,11 +157,15 @@ pub(crate) fn scan_alnum(x: u64) -> (usize, u64) {
     const HIGH: u64 = ONES * 0x80;
     let low7 = x & !HIGH;
     let folded = low7 | (ONES * 0x20);
-    let letters =
-        folded.wrapping_add(ONES * (0x80 - b'a' as u64)) & !folded.wrapping_add(ONES * (0x80 - b'z' as u64 - 1));
-    let digits = low7.wrapping_add(ONES * (0x80 - b'0' as u64)) & !low7.wrapping_add(ONES * (0x80 - b'9' as u64 - 1));
+    let letters = folded.wrapping_add(ONES * (0x80 - b'a' as u64))
+        & !folded.wrapping_add(ONES * (0x80 - b'z' as u64 - 1));
+    let digits = low7.wrapping_add(ONES * (0x80 - b'0' as u64))
+        & !low7.wrapping_add(ONES * (0x80 - b'9' as u64 - 1));
     let other = !((letters | digits) & !x) & HIGH;
-    ((other.trailing_zeros() >> 3) as usize, x | ((letters & !x & HIGH) >> 2))
+    (
+        (other.trailing_zeros() >> 3) as usize,
+        x | ((letters & !x & HIGH) >> 2),
+    )
 }
 
 #[cfg(test)]
@@ -175,9 +186,17 @@ mod tests {
             "x\0",
             "x",
         ];
-        let map: HashMap<&str, u32> = words.iter().enumerate().map(|(i, w)| (*w, i as u32)).collect();
+        let map: HashMap<&str, u32> = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (*w, i as u32))
+            .collect();
         let table = PieceTable::build(map.iter().map(|(k, &v)| (k.as_bytes(), v)));
-        for probe in words.iter().copied().chain(["", "abcd", "abcdefghij", "b", "x\0\0"]) {
+        for probe in words
+            .iter()
+            .copied()
+            .chain(["", "abcd", "abcdefghij", "b", "x\0\0"])
+        {
             let b = probe.as_bytes();
             let got = if b.is_empty() {
                 None
@@ -201,7 +220,10 @@ mod tests {
                 let mut bytes = *b"Ab9zZ0aQ";
                 bytes[pos] = b;
                 let (n, lowered) = scan_alnum(u64::from_le_bytes(bytes));
-                let want = bytes.iter().position(|c| !c.is_ascii_alphanumeric()).unwrap_or(8);
+                let want = bytes
+                    .iter()
+                    .position(|c| !c.is_ascii_alphanumeric())
+                    .unwrap_or(8);
                 assert_eq!(n, want, "byte {b:#x} at {pos}");
                 let lowered = lowered.to_le_bytes();
                 for k in 0..n {

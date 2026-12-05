@@ -8,6 +8,9 @@ use std::{fmt, path::Path};
 pub struct CallSites {
     pub hits: Vec<CallSite>,
     pub truncated: bool,
+    pub resolution: &'static str,
+    pub match_kind: &'static str,
+    pub evidence: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,6 +125,13 @@ pub async fn lookup(
     let mut result = CallSites {
         hits: Vec::new(),
         truncated: false,
+        resolution: "syntactic_name",
+        match_kind: if name.chars().all(|c| c == '_' || c.is_alphanumeric()) {
+            "terminal_name"
+        } else {
+            "qualified_target"
+        },
+        evidence: "Syntactic call-target matches; not type-resolved.",
     };
     let mut previous = None;
     for row in rows {

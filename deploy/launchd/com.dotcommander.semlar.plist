@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.dotcommander.semlar</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@HOME@/.local/bin/semlar</string>
+        <string>--no-interaction</string>
+        <string>serve</string>
+        <string>--preload</string>
+        <string>--host</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>8787</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>@HOME@</string>
+        <key>XDG_DATA_HOME</key>
+        <string>@HOME@/.local/share</string>
+        <key>SEMLAR_MODEL</key>
+        <string>potion-base-32M</string>
+        <key>SEMLAR_MODEL_DIR</key>
+        <string>@HOME@/.local/share/sem-rs/models/potion-base-32M</string>
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>@HOME@</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ExitTimeOut</key>
+    <integer>30</integer>
+    <key>StandardOutPath</key>
+    <string>@HOME@/Library/Logs/semlar/stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>@HOME@/Library/Logs/semlar/stderr.log</string>
+</dict>
+</plist>

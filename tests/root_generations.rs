@@ -221,6 +221,35 @@ fn terminated_refresh_keeps_the_previous_committed_snapshot_and_hits_readable() 
     let during = search()?;
     assert_eq!(during["snapshot"], original["snapshot"]);
     assert_eq!(during["hits"], original["hits"]);
+    let context = fixture.json(
+        BASE,
+        &[
+            "context",
+            "household",
+            "--root",
+            root_arg,
+            "--budget",
+            "2000",
+            "--json",
+        ],
+    )?;
+    assert_eq!(context["snapshot"], original["snapshot"]);
+    assert!(
+        context["context"]
+            .as_str()
+            .unwrap()
+            .contains("original generation")
+    );
+    let citation = handle(&original["hits"][0]);
+    assert_eq!(
+        fixture.json(BASE, &["get", citation, "--json"])?["text"],
+        original["hits"][0]["text"]
+    );
+    let widened = fixture.output(BASE, &["get", citation, "--context-lines", "1"], "")?;
+    assert!(
+        !widened.status.success(),
+        "changed working file supplied context"
+    );
     assert_eq!(
         fixture.sql(&format!("SELECT pg_terminate_backend({backend})"))?,
         "t"

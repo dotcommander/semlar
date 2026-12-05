@@ -18,6 +18,7 @@ pub struct Impact {
     pub definitions: Vec<TestReference>,
     pub files: Vec<ImpactFile>,
     pub truncated: bool,
+    pub resolution: &'static str,
     pub evidence: &'static str,
 }
 
@@ -184,6 +185,7 @@ pub async fn impact(
         definitions: declarations,
         files: files.into_values().collect(),
         truncated,
+        resolution: "syntactic_name",
         evidence: "Syntactic call-name matches within the cited root. Alias resolution and dynamic dispatch require source inspection.",
     })
 }

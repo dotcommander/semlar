@@ -28,3 +28,5 @@ fn cors(_env: &Env) -> config::cors::Cors {
         ..Default::default()
     }
 }
+
+pub(crate) mod user;

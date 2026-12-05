@@ -7,6 +7,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod registry;
+pub use registry::{
+    embedding_model_dir, register_model, registered_model, registered_models, validate_embedding_id,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Role {
+    Query,
+    Document,
+}
+
+pub struct EncodedBatch {
+    pub vectors: Vec<Vec<f32>>,
+    pub token_counts: Vec<usize>,
+    pub truncated_indices: Vec<usize>,
+}
+
 pub const CODE_MODEL: &str = "potion-code-16M-v2";
 pub const RETRIEVAL_MODEL: &str = "potion-retrieval-32M";
 
@@ -60,8 +77,11 @@ pub fn search_model_dir(name: &str) -> Result<PathBuf> {
 #[derive(Clone)]
 pub struct SearchModel {
     model: StaticModel,
-    kind: ModelKind,
+    kind: Option<ModelKind>,
+    name: String,
     identity: String,
+    query_prefix: String,
+    document_prefix: String,
 }
 
 impl SearchModel {
@@ -110,13 +130,63 @@ impl SearchModel {
         let identity = format!("{name}/encoding-v1/{asset_digest}");
         Ok(Self {
             model,
-            kind,
+            kind: Some(kind),
+            name: name.to_owned(),
             identity,
+            query_prefix: String::new(),
+            document_prefix: String::new(),
         })
     }
 
-    pub fn name(&self) -> &'static str {
-        self.kind.name()
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn dimensions(&self) -> usize {
+        self.model.dim()
+    }
+
+    pub fn token_limit(&self) -> Option<usize> {
+        match self.kind {
+            Some(ModelKind::Base | ModelKind::Code) => Some(256),
+            _ => self.model.max_length(),
+        }
+    }
+
+    pub fn load_embedding(name: &str, dir: &Path) -> Result<Self> {
+        if ModelKind::parse(name).is_ok() {
+            return Self::load(name, dir);
+        }
+        let metadata = registered_model(name)?;
+        let assets = registry::read_assets(dir)?;
+        let digest = registry::digest_assets(&assets);
+        ensure!(
+            digest == metadata.asset_digest,
+            "registered model assets changed; register {name} again after repairing the source"
+        );
+        let identity = registry::custom_identity(
+            name,
+            &digest,
+            &metadata.query_prefix,
+            &metadata.document_prefix,
+        );
+        ensure!(
+            identity == metadata.identity,
+            "registered role settings changed; register {name} again"
+        );
+        let model = StaticModel::from_bytes(&assets[0], &assets[2], &assets[1], None)?;
+        ensure!(
+            model.dim() == metadata.dimensions && model.max_length() == metadata.token_limit,
+            "registered model metadata does not match its assets"
+        );
+        Ok(Self {
+            model,
+            kind: None,
+            name: name.to_owned(),
+            identity,
+            query_prefix: metadata.query_prefix,
+            document_prefix: metadata.document_prefix,
+        })
     }
 
     pub fn identity(&self) -> &str {
@@ -125,35 +195,90 @@ impl SearchModel {
 
     /// Content tokens before truncation or framing, using the active tokenizer.
     pub fn tokens(&self, text: &str) -> Result<usize> {
-        if self.kind == ModelKind::Base {
+        if self.kind == Some(ModelKind::Base) {
             Ok(self
                 .model
                 .wordpiece_framed_ids(text, 2, 3, usize::MAX)?
                 .len()
                 - 2)
         } else {
-            Ok(self.model.native_wordpiece_ids(text)?.len())
+            Ok(self.model.token_ids(text)?.len())
         }
     }
 
     pub(crate) fn independent_section(&self, text: &str) -> bool {
         self.model
-            .independent_section(text, self.kind == ModelKind::Base)
+            .independent_section(text, self.kind == Some(ModelKind::Base))
     }
 
     pub fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        ordered_batch(texts, |text| self.embed(text))
+        Ok(self.encode_batch(texts, Role::Document)?.vectors)
     }
 
     pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
-        if text.trim_start().is_empty() {
-            bail!("cannot embed empty text");
+        Ok(self.encode_input(text, Role::Document)?.0)
+    }
+
+    pub fn encode_batch(&self, texts: &[String], role: Role) -> Result<EncodedBatch> {
+        let rows: Vec<_> = if texts.len() < 8 {
+            texts
+                .iter()
+                .map(|text| self.encode_input(text, role))
+                .collect::<Result<_>>()?
+        } else {
+            texts
+                .par_iter()
+                .with_min_len(4)
+                .map(|text| self.encode_input(text, role))
+                .collect::<Result<_>>()?
+        };
+        let mut batch = EncodedBatch {
+            vectors: Vec::with_capacity(rows.len()),
+            token_counts: Vec::with_capacity(rows.len()),
+            truncated_indices: Vec::new(),
+        };
+        for (index, (vector, count, truncated)) in rows.into_iter().enumerate() {
+            batch.vectors.push(vector);
+            batch.token_counts.push(count);
+            if truncated {
+                batch.truncated_indices.push(index);
+            }
         }
-        match self.kind {
-            ModelKind::Base => self.model.encode_wordpiece_framed(text, 2, 3, 256),
-            ModelKind::Code => self.model.encode_native_wordpiece(text, 256),
-            ModelKind::Retrieval => Ok(self.model.encode_single(text)),
-        }
+        Ok(batch)
+    }
+
+    fn encode_input(&self, text: &str, role: Role) -> Result<(Vec<f32>, usize, bool)> {
+        ensure!(!text.trim_start().is_empty(), "cannot embed empty text");
+        let prefix = match role {
+            Role::Query => &self.query_prefix,
+            Role::Document => &self.document_prefix,
+        };
+        let prepared;
+        let text = if prefix.is_empty() {
+            text
+        } else {
+            prepared = format!("{prefix}{text}");
+            &prepared
+        };
+        let encoded = match self.kind {
+            Some(ModelKind::Base) => {
+                self.model
+                    .encode_counted(text, Some((2, 3)), Some(256), false)
+            }
+            Some(ModelKind::Code) => self.model.encode_counted(text, None, Some(256), false),
+            Some(ModelKind::Retrieval) => {
+                self.model
+                    .encode_counted(text, None, self.model.max_length(), true)
+            }
+            None => self
+                .model
+                .encode_counted(text, None, self.model.max_length(), false),
+        }?;
+        ensure!(
+            encoded.0.iter().all(|value| value.is_finite()),
+            "model produced nonfinite values"
+        );
+        Ok(encoded)
     }
 }
 
@@ -171,4 +296,139 @@ pub(crate) fn ordered_batch(
         .with_min_len(4)
         .map(|text| encode(text))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validation_tokenizer() -> tokenizers::Tokenizer {
+        tokenizers::Tokenizer::from_bytes(br###"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[UNK]":0,"hello":1}}}"###).unwrap()
+    }
+
+    #[test]
+    fn nonfinite_rows_and_weights_are_rejected_before_encoding() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let error = StaticModel::from_owned(
+                validation_tokenizer(),
+                vec![0.0, 0.0, 0.0, value],
+                2,
+                2,
+                false,
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("embeddings contain nonfinite"));
+            let error = StaticModel::from_owned(
+                validation_tokenizer(),
+                vec![0.0; 4],
+                2,
+                2,
+                false,
+                Some(vec![1.0, value]),
+                None,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("weights contain nonfinite"));
+        }
+    }
+
+    #[test]
+    fn overflowed_embedding_output_is_rejected() {
+        let model = SearchModel {
+            model: StaticModel::from_owned(
+                validation_tokenizer(),
+                vec![0.0, f32::MAX],
+                2,
+                1,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+            kind: None,
+            name: "overflow".to_owned(),
+            identity: "overflow".to_owned(),
+            query_prefix: String::new(),
+            document_prefix: String::new(),
+        };
+        for role in [Role::Query, Role::Document] {
+            let error = model
+                .encode_batch(&["hello hello".to_owned()], role)
+                .err()
+                .expect("overflow must fail before serialization or ranking");
+            assert!(error.to_string().contains("nonfinite"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires all three pinned model installations"]
+    fn counted_pinned_embeddings_preserve_legacy_policy() {
+        let cases = [
+            "short text".to_owned(),
+            "École 東京\u{000b}Word [MASK] Straße".to_owned(),
+            "hello ".repeat(254),
+            "hello ".repeat(255),
+            "hello ".repeat(256),
+            "hello ".repeat(257),
+            "abcdefghij".repeat(600),
+            "hello [SEP] 東京\u{000b}Word [MASK] ".repeat(200),
+            format!("{}[SEP] late [MASK]", "hello ".repeat(270)),
+        ];
+        for kind in ModelKind::ALL {
+            let model =
+                SearchModel::load(kind.name(), &search_model_dir(kind.name()).unwrap()).unwrap();
+            let batch = model.encode_batch(&cases, Role::Document).unwrap();
+            for (index, text) in cases.iter().enumerate() {
+                let legacy = match kind {
+                    ModelKind::Base => model
+                        .model
+                        .encode_wordpiece_framed(text, 2, 3, 256)
+                        .unwrap(),
+                    ModelKind::Code => model.model.encode_native_wordpiece(text, 256).unwrap(),
+                    ModelKind::Retrieval => model.model.encode_single(text),
+                };
+                assert_eq!(
+                    batch.vectors[index]
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    legacy
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    "{} input {index}",
+                    kind.name()
+                );
+                assert_eq!(
+                    batch.token_counts[index],
+                    model.tokens(text).unwrap(),
+                    "{} input {index}",
+                    kind.name()
+                );
+            }
+            assert_eq!(
+                model.encode_batch(&cases, Role::Query).unwrap().vectors,
+                batch.vectors
+            );
+        }
+    }
+
+    #[test]
+    fn custom_identity_covers_role_settings_and_assets() {
+        let identity = registry::custom_identity("custom", "assets", "query: ", "document: ");
+        assert_ne!(
+            identity,
+            registry::custom_identity("custom", "changed", "query: ", "document: ")
+        );
+        assert_ne!(
+            identity,
+            registry::custom_identity("custom", "assets", "different", "document: ")
+        );
+        assert_ne!(
+            identity,
+            registry::custom_identity("custom", "assets", "query: ", "different")
+        );
+    }
 }

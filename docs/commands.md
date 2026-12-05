@@ -1,10 +1,44 @@
 # Command guide
 
-Use `semlar -h` for a short guide by task and `semlar list` for the full catalog, including administration commands. To inspect one command, run `semlar help search` or `semlar search --help`. Run `semlar --version` to check the installed version. The quick guide highlights headings in a terminal. Redirecting the output, setting `NO_COLOR=1`, or using `TERM=dumb` gives you plain text.
+Use `semlar -h` for a short guide by task and `semlar list` for a grouped Semlar command catalog. Use `semlar list --json` for command summaries and dependency flags, or `semlar list --all` for framework administration and diagnostics. Dependency flags describe default invocations. Search can use lexical mode without model assets, and review can cite supplied patch hunks with optional database enrichment. To inspect one command, run `semlar help search` or `semlar search --help`. Run `semlar --version` to check the installed version. The quick guide highlights headings in a terminal. Redirecting the output, setting `NO_COLOR=1`, or using `TERM=dumb` gives you plain text.
+
+## Serve embeddings
+
+Install pinned model assets with `semlar model install --model potion-base-32M`. The native installer verifies checksums and reuses verified assets from `--source DIR` or the local cache. Use `--directory DIR` for an explicit installation target.
+
+Register local Model2Vec assets with `semlar model register ID --source DIR`, adding `--query-prefix` and `--document-prefix` when required. Start a warm server with `semlar serve --preload`. `GET /health` reports liveness, and `GET /ready` checks that the default encoder is usable. [Embedding API, roles and truncation](http.md) · [Service templates](services.md)
+
+## Agent quick reference
+
+Use this workflow after indexing the checkout with `semlar index .`. Replace `HANDLE` with a `sem1-` citation returned by indexed search.
+
+```sh
+semlar find 'refresh' --root . --json
+semlar search 'index refresh' --root . --refresh --json
+semlar context 'index refresh' --root . --mode lexical --budget-bytes 2048 --json
+semlar get HANDLE --context-lines 3 --json
+semlar impact HANDLE --json
+git diff | semlar review --root . --json
+```
+
+`find` reads the worktree offline. `review` preserves supplied patch output when optional database enrichment fails. Use `index_evidence` to inspect that enrichment result and `change_coverage` to check whether every hunk fit.
+
+`--budget` counts tokens with the selected Potion WordPiece tokenizer. Your LLM can count the same text differently. `--budget-bytes` counts exact UTF-8 output bytes, including citation headers and separators. Context JSON reports `budget_unit`, `used_bytes`, `used_tokens`, `tokenizer`, and `omitted_hits`. Call and test relationships use syntactic names. Inspect duplicate definitions and qualified call targets before choosing a declaration.
+
+## Keep an index current
+
+Use `--refresh` on `search`, `context`, `refs`, `trace`, or `review` to incrementally refresh one registered root before reading indexed evidence. Refresh preserves the root's admission settings and reuses unchanged embeddings. It requires a single root and conflicts with `--all-roots`. JSON includes refresh statistics when a refresh runs. If the index is unavailable, retry `review` without `--refresh` to get patch-only output.
+
+```sh
+semlar status --root . --check-freshness --json
+semlar watch . --json
+```
+
+The freshness check compares admitted disk files with indexed hashes and reports added, changed and deleted counts plus a sorted sample of at most 25 paths. It works without model assets. `watch` performs an initial sync, keeps one model warm, coalesces edits per root, and writes NDJSON lifecycle events. Use `--debounce-ms N` to change its default 300 ms debounce or `--all-roots` to watch every registered root. Add `--register` to initialize a named unregistered root. Ctrl+C or SIGTERM allows the current refresh transaction to finish before exit.
 
 ## Find a passage
 
-Use `semlar find PATTERN` to read the best matching excerpt in the current checkout. It runs ripgrep over supported files using Semlar’s ignore rules, then ranks the results lexically. Pass a ripgrep regex to select candidates and an optional question to rank them. Rust matches use the existing bounded function context. Other files show up to two surrounding lines on each side.
+Use `semlar find PATTERN` to read the best matching excerpt in the current checkout. It runs ripgrep over supported files using Semlar’s ignore rules, then ranks the results lexically. Pass a ripgrep regex to select candidates and an optional question to rank them. Matches in Rust, Go, TypeScript/TSX, JavaScript/JSX, PHP and Python use bounded function context. Other files show up to two surrounding lines on each side. `find` works offline with ripgrep and reads the current files directly. Add `--json`, `--limit N`, `--root PATH`, `--dir DIR`, or `--explain` for scripts and scoped retrieval. Its default text output contains one best excerpt.
 
 ```sh
 semlar find 'retry|backoff' --ask 'When do retries stop?'
@@ -16,7 +50,7 @@ For indexed search, ask a question directly.
 semlar search 'how do we roll back a failed refresh?' --limit 5
 ```
 
-Start with hybrid `search` when you can describe the behavior but cannot name its implementation. Switch to `--mode lexical` when the words themselves matter, or `--mode semantic` when the source may express the idea differently. Interactive searches beneath an indexed checkout select its nearest registered root and print `Searching <root>`. Outside indexed checkouts they print `Searching all indexed roots`. Use `--root PATH` to choose the project or `--all-roots` to search every project. JSON, batch, redirected and `--no-interaction` searches retain global scope unless you supply `--root`. Ask for `--kind test` when you want an executable example, `--kind code` for the implementation, or `--kind note` for a written explanation.
+Start with hybrid `search` when you can describe the behavior but cannot name its implementation. Switch to `--mode lexical` when the words themselves matter, or `--mode semantic` when the source may express the idea differently. Search, context, refs and trace resolve scope in the same order for terminal, JSON, piped, batch and `--no-interaction` use. An explicit `--root PATH` selects one project, and `--all-roots` selects every indexed project. By default, Semlar selects the nearest registered ancestor of the working directory. Outside a registered checkout it searches all roots, or fails if you pass `--strict-root`. Set `SEMLAR_SCOPE=all` or `semlar config set default_scope all` to keep global scope inside a checkout. JSON reports the resolved `scope`. Ask for `--kind test` when you want an executable example, `--kind code` for the implementation, or `--kind note` for a written explanation.
 
 | When you want to… | Run |
 |---|---|
@@ -26,7 +60,7 @@ Start with hybrid `search` when you can describe the behavior but cannot name it
 | Understand why an unexpected hit appeared near the top | `semlar search 'index refresh' --explain` |
 | Check nearby passages when the leading hit is in the right file but the wrong part | `semlar search 'index refresh' --rerank` |
 
-Indexed `search` and `context` accept `--dir DIR` with `--root PATH`. Use a relative directory, or `.` for the whole root. Trailing slashes are accepted.
+Indexed `search` and `context` accept `--dir DIR` within the resolved single root. Use a relative directory, or `.` for the whole root. Trailing slashes are accepted. A directory outside that root is rejected.
 
 For a report such as “config validation rejected request_timeout,” try
 `semlar search 'config validation rejected request_timeout' --rerank --explain`.
@@ -64,7 +98,9 @@ Once a search turns up a useful passage, the next command depends on what you st
 | Given a working implementation, find comparable code in another project without guessing its names | `semlar analog HANDLE --root /path/to/other-project` |
 | Recover a lead from a retired citation after an edit, then inspect the suggested replacement | `semlar relocate HANDLE` |
 
-Call relationships come from syntax. If multiple declarations share a name, inspect the cited candidates. Relocation searches the selected model's last 10,000 retired citations.
+Call relationships come from syntax. JSON identifies this with `resolution: "syntactic_name"`. If multiple declarations share a name, outline reports the root-scoped definition count and suppresses ambiguous test links. Inspect the cited candidates with `impact`. Call lookup reports whether it matched a terminal name or a qualified written target in `match_kind`. Relocation searches the selected model's last 10,000 retired citations.
+
+`get --context-lines N` verifies the current source hash before returning surrounding lines. If the file changed, `--json` returns a `stale_source` error with recovery commands. A retired handle reports the recovery information retained in the index. Refresh the root, then use `relocate` to find current citations.
 
 ## Review a patch
 
@@ -130,7 +166,7 @@ For an admitted document collection, use `semlar index --notes-only /path/to/rec
 
 Root-scoped search and clustering return a `snapshot` with the same metadata from the transaction that read their rows. Search hits and cluster members include the full source's `source_sha256` and half-open UTF-8 `start_byte` and `end_byte`. Existing installations populate digest and offset fields on their next refresh. The excerpt retains the indexed source bytes, including CRLF. Clients can reopen a source and verify its digest and byte slice before exposing the citation.
 
-`trace` accepts file-and-line locations for every indexed extension. Python and Swift have searchable, citable text excerpts. Markdown also has indexed headings. Declaration and call queries use the Rust, Go, TypeScript/TSX, JavaScript/JSX and PHP grammars. Outline JSON reports the file's `capability` and any `limitation`.
+`trace` accepts file-and-line locations for every indexed extension. Swift has searchable, citable text excerpts. Markdown also has indexed headings. Declaration and call queries use the Rust, Go, TypeScript/TSX, JavaScript/JSX, PHP and Python grammars. Python includes `.pyi` stubs, decorators, classes, methods, tests and bare or qualified calls. Configuration, schema and infrastructure formats are admitted as searchable `text_only` evidence within the documented size and exclusion rules. Outline JSON reports the file's `capability` and any `limitation`.
 
 ## Use results in a script
 
@@ -162,7 +198,7 @@ rg --json -C 2 -t rust 'ordered_batch' src |
   semlar search 'when are texts encoded in parallel?' --rg-json - --function-context --mode lexical --limit 1
 ```
 
-Semlar returns the innermost Rust function containing the match when its full lines fit in 2,048 bytes, including indentation and line endings. For a larger function, a declaration match can return a prefix of complete lines that fits the same cap. If the prefix would cut off the match, Semlar keeps the grep window. Body matches in larger functions, other languages, and matches without a clear owner also keep their grep windows, including the supplied context lines.
+Semlar returns the innermost function containing the match in Rust, Go, TypeScript/TSX, JavaScript/JSX, PHP or Python when its full lines fit in 2,048 bytes, including indentation and line endings. For a larger function, a declaration match can return a prefix of complete lines that fits the same cap. If the prefix would cut off the match, Semlar keeps the grep window. Body matches in larger functions, unsupported languages, same-line ambiguous declarations, and matches without a clear owner also keep their grep windows, including the supplied context lines.
 
 Matches sharing a result range appear together. The text header lists their original lines, and JSON preserves them in `matched_lines` as inclusive `start_line` and `end_line` pairs. With function context, lexical ranking uses English word stems, evidence in matching lines and whether the question names the function. Hybrid averages the lexical score with embedding similarity. Use `--limit` to choose how many ranked results to read. [Measured first-result accuracy](retrieval-accuracy.md#rust-function-context)
 
@@ -174,7 +210,7 @@ Use `--mode lexical` for query-word coverage, `--mode semantic` for embedding si
 <summary>How a command becomes a citation</summary>
 
 1. Laravel registers the commands, routes, migrations and lazy encoder in [app.rs](../src/app.rs).
-2. The indexer extracts declarations and calls from Rust, Go, TypeScript/TSX, JavaScript/JSX and PHP. It uses headings for Markdown and bounded excerpts for other supported text. [Passage extraction](../src/passages.rs)
+2. The indexer extracts declarations and calls from Rust, Go, TypeScript/TSX, JavaScript/JSX, PHP and Python. It uses headings for Markdown and bounded excerpts for other supported text. [Passage extraction](../src/passages.rs)
 3. Laravel Search batches the passages that need inference. PostgreSQL commits passages, vectors, call relationships and retired citations together. [Index refresh](../src/store.rs)
 4. Search filters by root and kind, then ranks passages using term weights, cosine similarity or both. The CLI loads the cited excerpts in ranked order. [Search driver](../src/search_engine.rs)
 5. `get` resolves the handle to indexed text. When you request surrounding lines, it also verifies the current file hash. [Citation lookup](../src/evidence.rs)

@@ -48,6 +48,7 @@ fn impact_groups_cited_calls_and_tests_and_reports_ambiguity_within_model_root()
             .find(|hit| hit["symbol"] == "work")
             .unwrap();
         let result = fixture.json(model, &["impact", handle(target), "--json"])?;
+        assert_eq!(result["resolution"], "syntactic_name");
         assert_eq!(result["ambiguous"], false);
         assert_eq!(array(&result, "definitions").len(), 1);
         assert_eq!(array(&result, "files").len(), 2);
@@ -100,6 +101,7 @@ fn impact_groups_cited_calls_and_tests_and_reports_ambiguity_within_model_root()
         fs::write(root.join("duplicate.rs"), "fn work() {}\n")?;
         fixture.index(model, &[&root])?;
         let ambiguous = fixture.json(model, &["impact", handle(target), "--json"])?;
+        assert_eq!(ambiguous["resolution"], "syntactic_name");
         assert_eq!(ambiguous["ambiguous"], true);
         assert_eq!(array(&ambiguous, "definitions").len(), 2);
         assert_eq!(matching_passages(&ambiguous).len(), 2);
@@ -169,7 +171,7 @@ fn impact_explains_text_only_language_capabilities() -> Result<()> {
     fs::write(root.join("work.py"), "def python_marker(): pass\n")?;
     fs::write(root.join("work.swift"), "func swift_marker() {}\n")?;
     fixture.index(BASE, &[&root])?;
-    for query in ["python_marker", "swift_marker"] {
+    for query in ["swift_marker"] {
         let search = fixture.json(BASE, &["search", query, "--mode", "lexical", "--json"])?;
         let target = &array(&search, "hits")[0];
         let output = fixture.output(BASE, &["impact", handle(target), "--json"], "")?;

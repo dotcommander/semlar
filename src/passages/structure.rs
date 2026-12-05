@@ -4,6 +4,7 @@ use super::language;
 use super::{legacy_call_name, walk_named};
 #[cfg(test)]
 use anyhow::Result;
+use std::collections::BTreeSet;
 #[cfg(test)]
 use std::path::Path;
 use tree_sitter::Node;
@@ -52,6 +53,7 @@ fn structure(path: &Path, source: &str) -> Result<Structure> {
 pub(super) fn from_tree(root: Node<'_>, source: &str) -> Structure {
     let mut result = Structure::default();
     let mut enclosing = Vec::<(usize, usize)>::new();
+    let mut call_ranges = BTreeSet::new();
     walk_named(root, |node| {
         while enclosing
             .last()
@@ -60,19 +62,40 @@ pub(super) fn from_tree(root: Node<'_>, source: &str) -> Structure {
             enclosing.pop();
         }
         if let Some(name) = declaration_name(node) {
-            let body = declaration_body(node);
-            let ordinal = result.declarations.len();
-            result.declarations.push(DeclarationOccurrence {
-                name: source[name.byte_range()].to_owned(),
-                kind: node.kind().to_owned(),
-                start_byte: node.start_byte(),
-                end_byte: node.end_byte(),
-                body_start_byte: body.map(|body| body.start_byte()),
-                body_end_byte: body.map(|body| body.end_byte()),
-            });
-            enclosing.push((node.end_byte(), ordinal));
+            let start_byte = node
+                .parent()
+                .filter(|parent| parent.kind() == "decorated_definition")
+                .unwrap_or(node)
+                .start_byte();
+            let end_byte = node.end_byte();
+            let valid_declaration = start_byte < end_byte
+                && source.get(start_byte..end_byte).is_some()
+                && source
+                    .get(name.byte_range())
+                    .is_some_and(|name| !name.is_empty());
+            if valid_declaration {
+                let body = declaration_body(node).filter(|body| {
+                    body.start_byte() >= start_byte
+                        && body.end_byte() <= end_byte
+                        && source.get(body.byte_range()).is_some()
+                });
+                let ordinal = result.declarations.len();
+                result.declarations.push(DeclarationOccurrence {
+                    name: source[name.byte_range()].to_owned(),
+                    kind: node.kind().to_owned(),
+                    start_byte,
+                    end_byte,
+                    body_start_byte: body.map(|body| body.start_byte()),
+                    body_end_byte: body.map(|body| body.end_byte()),
+                });
+                enclosing.push((node.end_byte(), ordinal));
+            }
         }
-        if let Some((start_byte, end_byte, terminal)) = call_target(node, source) {
+        if let Some((start_byte, end_byte, terminal)) = call_target(node, source)
+            && start_byte < end_byte
+            && source.get(start_byte..end_byte).is_some()
+            && call_ranges.insert((start_byte, end_byte))
+        {
             result.calls.push(CallOccurrence {
                 name: terminal.to_owned(),
                 target: source[start_byte..end_byte].to_owned(),
@@ -140,7 +163,7 @@ fn declaration_body(node: Node<'_>) -> Option<Node<'_>> {
 
 fn call_target<'a>(node: Node<'_>, source: &'a str) -> Option<(usize, usize, &'a str)> {
     match node.kind() {
-        "call_expression" | "function_call_expression" => {
+        "call" | "call_expression" | "function_call_expression" => {
             let target = node.child_by_field_name("function")?;
             Some((
                 target.start_byte(),
@@ -172,6 +195,7 @@ fn call_terminal<'a>(mut node: Node<'_>, source: &'a str) -> Option<&'a str> {
                 return source.get(node.byte_range());
             }
             "member_expression" => node = node.child_by_field_name("property")?,
+            "attribute" => node = node.child_by_field_name("attribute")?,
             "field_expression" | "selector_expression" => {
                 node = node.child_by_field_name("field")?
             }
@@ -188,6 +212,40 @@ fn call_terminal<'a>(mut node: Node<'_>, source: &'a str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn python_decorators_classes_and_calls_keep_exact_source_ranges() {
+        let source = "@decorate(flag=True)\nclass TestQueue:\n    @trace\n    def test_deliver(self):\n        self.helper()\n        client.queue.dispatch(42)\n        bare()\n";
+        let result = structure(Path::new("test_queue.py"), source).unwrap();
+        assert_eq!(result.declarations.len(), 2);
+        assert_eq!(result.declarations[0].name, "TestQueue");
+        assert_eq!(result.declarations[0].start_byte, 0);
+        let method = &result.declarations[1];
+        assert_eq!(method.name, "test_deliver");
+        assert_eq!(&source[method.start_byte..method.start_byte + 6], "@trace");
+        assert_eq!(
+            &source[method.body_start_byte.unwrap()..method.body_end_byte.unwrap()],
+            "self.helper()\n        client.queue.dispatch(42)\n        bare()"
+        );
+        let targets: Vec<_> = result
+            .calls
+            .iter()
+            .map(|call| (call.name.as_str(), call.target.as_str()))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                ("decorate", "decorate"),
+                ("helper", "self.helper"),
+                ("dispatch", "client.queue.dispatch"),
+                ("bare", "bare")
+            ]
+        );
+        for call in result.calls.iter().skip(1) {
+            assert_eq!(call.declaration, Some(1));
+            assert_eq!(&source[call.start_byte..call.end_byte], call.target);
+        }
+    }
 
     #[test]
     fn preserves_two_receivers_after_multibyte_text() {
@@ -240,6 +298,98 @@ mod tests {
             &source[evidence.declarations[1].start_byte..evidence.declarations[1].end_byte],
             "Second = string"
         );
+    }
+
+    #[test]
+    fn incomplete_sources_keep_valid_ranges_and_neighboring_declarations() {
+        for (path, source) in [
+            (
+                "broken.rs",
+                "fn before() { queue.run(); }\nfn broken(\nfn after() { neighbor.run(); }",
+            ),
+            (
+                "broken.go",
+                "package p\nfunc before() { queue.run() }\nfunc broken(\nfunc after() { neighbor.run() }",
+            ),
+            (
+                "broken.ts",
+                "function before() { queue.run(); }\nfunction broken(\nfunction after() { neighbor.run(); }",
+            ),
+            (
+                "broken.tsx",
+                "function before() { queue.run(); return <div/>; }\nfunction broken(\nfunction after() { neighbor.run(); }",
+            ),
+            (
+                "broken.js",
+                "function before() { queue.run(); }\nfunction broken(\nfunction after() { neighbor.run(); }",
+            ),
+            (
+                "broken.php",
+                "<?php function before() { $queue->run(); }\nfunction broken(\nfunction after() { $neighbor->run(); }",
+            ),
+            (
+                "broken.py",
+                "def before():\n    queue.run()\ndef broken(\ndef after():\n    neighbor.run()",
+            ),
+        ] {
+            let (passages, evidence) =
+                crate::passages::extract_for_index(Path::new(path), source, &|text| {
+                    Ok(text.split_whitespace().count())
+                })
+                .unwrap();
+            assert!(
+                evidence.declarations.iter().any(|d| d.name == "before"),
+                "{path}"
+            );
+            let mut ranges = BTreeSet::new();
+            for declaration in &evidence.declarations {
+                assert!(declaration.start_byte < declaration.end_byte, "{path}");
+                assert!(
+                    source
+                        .get(declaration.start_byte..declaration.end_byte)
+                        .is_some(),
+                    "{path}"
+                );
+                if let (Some(start), Some(end)) =
+                    (declaration.body_start_byte, declaration.body_end_byte)
+                {
+                    assert!(
+                        start >= declaration.start_byte && end <= declaration.end_byte,
+                        "{path}"
+                    );
+                    assert!(source.get(start..end).is_some(), "{path}");
+                } else {
+                    assert!(
+                        declaration.body_start_byte.is_none()
+                            && declaration.body_end_byte.is_none()
+                    );
+                }
+            }
+            for call in &evidence.calls {
+                assert!(call.start_byte < call.end_byte, "{path}");
+                assert_eq!(
+                    source.get(call.start_byte..call.end_byte),
+                    Some(call.target.as_str()),
+                    "{path}"
+                );
+                assert!(ranges.insert((call.start_byte, call.end_byte)), "{path}");
+                if let Some(ordinal) = call.declaration {
+                    let declaration = &evidence.declarations[ordinal];
+                    assert!(
+                        call.start_byte >= declaration.start_byte
+                            && call.end_byte <= declaration.end_byte,
+                        "{path}"
+                    );
+                }
+            }
+            for passage in passages {
+                assert_eq!(
+                    source.get(passage.start_byte..passage.end_byte),
+                    Some(passage.text.as_str()),
+                    "{path}"
+                );
+            }
+        }
     }
 
     #[test]

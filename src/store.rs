@@ -22,7 +22,7 @@ use std::{
 
 pub(crate) mod source_files;
 
-pub const CHUNK_VERSION: &str = "passages-v4";
+pub const CHUNK_VERSION: &str = "passages-v6";
 // Heading metadata does not change the encoder input or invalidate cached vectors.
 const EMBEDDING_CACHE_VERSION: &str = "passages-v3";
 pub const HISTORY_LIMIT: usize = 10_000;
@@ -209,6 +209,53 @@ pub async fn refresh_with_admission(
             RefreshScope::Published(stats) => Ok(stats),
             RefreshScope::Individual(roots) => refresh_registered(roots, model, table).await,
         }
+    })
+    .await
+}
+
+/// Refresh a still-registered root while preserving its admission under the writer lock.
+/// Return this transaction's generation before another writer can publish.
+pub(crate) async fn refresh_existing_root(
+    root: &str,
+    model: &SearchModel,
+) -> Result<(RefreshStats, String)> {
+    let encoder = laravel::resolve::<crate::services::Encoder>().await?;
+    let configured = encoder.load_indexed().await?;
+    require!(
+        configured.identity() == model.identity(),
+        "refresh model differs from the configured indexing encoder"
+    );
+    let name = model.name();
+    let table = passage_table(name)?;
+    search::without_syncing(async || {
+        db::transaction(async |_| {
+            lock_model(name).await?;
+            let admission = db::query!(
+                "SELECT notes_only,include_ignored FROM roots WHERE model={name} AND path={root}"
+            )
+            .select_one_as::<RootAdmission>()
+            .await?
+            .context("root is no longer registered; run semlar index to register it again")?;
+            let selected = BTreeSet::from([root.to_owned()]);
+            let RefreshScope::Published(stats) = refresh_in(
+                &selected,
+                model,
+                table,
+                admission.notes_only,
+                Some(admission.include_ignored),
+            )
+            .await?
+            else {
+                unreachable!("an explicit root publishes inside the current transaction")
+            };
+            let generation =
+                db::query!("SELECT generation FROM roots WHERE model={name} AND path={root}")
+                    .scalar::<String>()
+                    .await?
+                    .context("reading refreshed generation")?;
+            Ok((stats, generation))
+        })
+        .await
     })
     .await
 }
@@ -542,6 +589,17 @@ pub(crate) fn source_sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Directory names pruned by indexing, including paths that no longer exist.
+pub(crate) fn excluded_source_directory(name: &std::ffi::OsStr, include_ignored: bool) -> bool {
+    !include_ignored
+        && name.to_str().is_some_and(|name| {
+            matches!(
+                name,
+                "target" | "vendor" | "node_modules" | "dist" | "build" | "__pycache__" | "venv"
+            )
+        })
+}
+
 /// Apply the same traversal policy to indexing and explicitly supplied worktree paths.
 pub(crate) fn source_walker(
     root: &Path,
@@ -564,23 +622,80 @@ pub(crate) fn source_walker(
         .filter_entry(move |entry| {
             select(entry.path())
                 && !entry.file_type().is_some_and(|kind| kind.is_symlink())
-                && !(!include_ignored
-                    && entry.depth() > 0
+                && !(entry.depth() > 0
                     && entry.file_type().is_some_and(|kind| kind.is_dir())
-                    && matches!(
-                        entry.file_name().to_str(),
-                        Some(
-                            "target"
-                                | "vendor"
-                                | "node_modules"
-                                | "dist"
-                                | "build"
-                                | "__pycache__"
-                                | "venv"
-                        )
-                    ))
+                    && excluded_source_directory(entry.file_name(), include_ignored))
         });
     walker
+}
+
+fn admitted_source(entry: &ignore::DirEntry, notes_only: bool) -> bool {
+    entry.file_type().is_some_and(|kind| kind.is_file())
+        && passages::supported(entry.path())
+        && (!notes_only
+            || entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("txt")))
+}
+
+/// Read one admitted index source. Both callers use the same bytes for
+/// validation and hashing, while deciding separately how to handle read errors.
+fn read_index_source(
+    source_root: &source_files::SourceRoot,
+    relative: &Path,
+    entry: &ignore::DirEntry,
+    metadata: &std::fs::Metadata,
+) -> std::io::Result<Option<(String, String)>> {
+    if !passages::admitted_size(entry.path(), metadata.len()) {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let inode = entry.ino();
+    #[cfg(not(unix))]
+    let inode = None;
+    let bytes = source_root.read(relative, metadata, inode)?;
+    if !passages::admitted_size(entry.path(), bytes.len() as u64) || bytes.contains(&0) {
+        return Ok(None);
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+    Ok(Some((text, hash)))
+}
+
+/// Model-free disk state using the refresh walk, confined reads and source admission.
+pub(crate) fn disk_hashes(
+    root: &Path,
+    notes_only: bool,
+    include_ignored: bool,
+) -> Result<BTreeMap<String, String>> {
+    let source_root = source_files::SourceRoot::open(root)
+        .with_context(|| format!("opening indexed root {}", root.display()))?;
+    let mut hashes = BTreeMap::new();
+    for entry in source_walker(root, include_ignored, |_| true).build() {
+        let entry = entry.with_context(|| format!("walking indexed root {}", root.display()))?;
+        if !admitted_source(&entry, notes_only) {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        let relative = entry.path().strip_prefix(root)?;
+        let hash = match read_index_source(&source_root, relative, &entry, &metadata) {
+            Ok(Some((_, hash))) => hash,
+            Ok(None) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let path = entry
+            .path()
+            .to_str()
+            .context("indexed source path must be valid UTF-8")?;
+        hashes.insert(path.to_owned(), hash);
+    }
+    source_root.verify_path(root)?;
+    Ok(hashes)
 }
 
 async fn refresh_root(
@@ -619,15 +734,7 @@ async fn refresh_root(
     let walker = source_walker(Path::new(root), include_ignored, |_| true);
     for entry in walker.build() {
         let entry = entry.with_context(|| format!("walking indexed root {root}"))?;
-        if !entry.file_type().is_some_and(|kind| kind.is_file())
-            || !passages::supported(entry.path())
-            || (notes_only
-                && !entry
-                    .path()
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("txt")))
-        {
+        if !admitted_source(&entry, notes_only) {
             continue;
         }
         let path = entry
@@ -641,22 +748,13 @@ async fn refresh_root(
             .path()
             .strip_prefix(root)
             .with_context(|| format!("indexed source escaped root: {path}"))?;
-        #[cfg(unix)]
-        let walked_inode = entry.ino();
-        #[cfg(not(unix))]
-        let walked_inode = None;
-        let bytes = source_root
-            .read(relative, &admitted, walked_inode)
-            .with_context(|| format!("reading indexed source {path}"))?;
-        let text = match String::from_utf8(bytes) {
-            Ok(text) if !text.as_bytes().contains(&0) => text,
-            _ => {
-                // Leave any previous index entry in remaining so it is retired.
-                stats.skipped_files += 1;
-                continue;
-            }
+        let Some((text, hash)) = read_index_source(&source_root, relative, &entry, &admitted)
+            .with_context(|| format!("reading indexed source {path}"))?
+        else {
+            // An earlier index entry stays in remaining so it is retired.
+            stats.skipped_files += 1;
+            continue;
         };
-        let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
         stats.files += 1;
         if let Some((stored_path, (previous_hash, previous_sha256))) = remaining.remove_entry(path)
             && matches!(mode, RefreshMode::Current)

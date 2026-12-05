@@ -6,15 +6,15 @@
   "files": [
     {
       "path": "semlar/src/registered_root.rs",
-      "sha256": "3f1701324c18bc1ff0e139b60e0c4aae93977f6c1b971a7025fc3f831524cc8b"
+      "sha256": "1d7571f4a18a0a9429e5f93721deb775dc9b01b8e0c75aea073e5065a48d4478"
     },
     {
       "path": "semlar/src/console/rg_search/local.rs",
-      "sha256": "69e1ddeececda8ffa8aef904017044ebc6162e7041ab02145dc419eff1072d08"
+      "sha256": "efe1d53927cb63c6e03f3138f1ea18bccef873eee8ba8ab4cc948485b88f91c9"
     },
     {
       "path": "semlar/src/console/rg_search/find.rs",
-      "sha256": "40710bd2a435a6a02adb3a095a4d5a1f3c5436a100cd7ba99dbe9693188bcdec"
+      "sha256": "2ef306258cb1655113979850fc19246353ba6468f492898cac92c58ca3638ba0"
     }
   ],
   "questions": [
@@ -24,7 +24,7 @@
       "acceptable": [
         {
           "path": "semlar/src/registered_root.rs",
-          "line": 20,
+          "line": 22,
           "text": "                root.components().count() > previous.components().count()"
         }
       ]
@@ -35,7 +35,7 @@
       "acceptable": [
         {
           "path": "semlar/src/console/rg_search/local.rs",
-          "line": 60,
+          "line": 71,
           "text": "        budget.source_bytes += bytes.len() as u64;"
         }
       ]
@@ -46,7 +46,7 @@
       "acceptable": [
         {
           "path": "semlar/src/console/rg_search/find.rs",
-          "line": 106,
+          "line": 110,
           "text": "    let mut command = Command::new(\"rg\");"
         }
       ]

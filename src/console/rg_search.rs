@@ -3,9 +3,11 @@ mod find;
 mod function_context;
 mod lexical;
 mod local;
-mod question;
+pub(super) mod question;
+pub(super) use find::find_question;
 
 use super::{QueryArgs, emit_json};
+use crate::store::source_files::FILE_BYTES;
 use crate::{Ranking, passages, services::Encoder, store};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -17,25 +19,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(super) use question::Query as LocalQuestion;
-
-pub(super) fn find_question(
-    query: &str,
-    parsed: &LocalQuestion,
-) -> Result<Option<super::ask::Answer>> {
-    Ok(
-        find::top_match(None, query, Some(parsed))?.map(|hit| super::ask::Answer {
-            path: hit.path,
-            start_line: hit.start_line,
-            end_line: hit.end_line,
-            text: hit.text,
-        }),
-    )
-}
-
 const INPUT_BYTES: u64 = 8 << 20;
 const SOURCE_BYTES: u64 = 64 << 20;
-const FILE_BYTES: u64 = 8 << 20;
 const MAX_RECORDS: usize = 32_768;
 const MAX_BLOCKS: usize = 4096;
 
@@ -93,6 +78,7 @@ fn read_events(
     reader: impl Read,
     root: &Path,
     root_argument: &Path,
+    producer_directory: &Path,
     events: &mut Events,
 ) -> Result<()> {
     let mut input = BufReader::new(reader.take(INPUT_BYTES - events.bytes + 1));
@@ -114,7 +100,12 @@ fn read_events(
             Event::Context { data } => (data, false),
             Event::Begin | Event::End | Event::Summary => continue,
         };
-        let path = std::path::absolute(record.path.into_text()?)?;
+        let supplied_path = PathBuf::from(record.path.into_text()?);
+        let path = if supplied_path.is_absolute() {
+            supplied_path
+        } else {
+            std::path::absolute(producer_directory.join(supplied_path))?
+        };
         let relative = path
             .strip_prefix(root_argument)
             .or_else(|_| path.strip_prefix(root))
@@ -325,6 +316,9 @@ fn load_blocks(root: &Path, mut supplied: Supplied, function_context: bool) -> R
         };
         let relative = path.strip_prefix(root)?;
         let metadata = entry.metadata()?;
+        if !passages::admitted_size(path, metadata.len()) {
+            continue;
+        }
         ensure!(
             metadata.is_file(),
             "expected a regular file: {}",
@@ -343,6 +337,9 @@ fn load_blocks(root: &Path, mut supplied: Supplied, function_context: bool) -> R
         let bytes = held
             .read_limited(relative, &metadata, inode, limit)
             .with_context(|| format!("reading {}", path.display()))?;
+        if !passages::admitted_size(path, bytes.len() as u64) {
+            continue;
+        }
         remaining -= bytes.len() as u64;
         let source = std::str::from_utf8(&bytes).context("ripgrep source must be UTF-8")?;
         ensure!(
@@ -366,18 +363,22 @@ fn load_blocks(root: &Path, mut supplied: Supplied, function_context: bool) -> R
     Ok(blocks)
 }
 
-fn rank(
+async fn rank(
     blocks: &mut [Block],
     query: &str,
     mode: Ranking,
     explain: bool,
-    model: Option<&crate::SearchModel>,
-) -> Result<()> {
+) -> laravel::Result<()> {
     if blocks.is_empty() {
         return Ok(());
     }
     let query_words = store::identifier_words(query);
     let words: HashSet<_> = query_words.split_whitespace().collect();
+    let model = if mode == Ranking::Lexical {
+        None
+    } else {
+        Some(laravel::resolve::<Encoder>().await?.load().await?)
+    };
     let query_vector = model.as_ref().map(|model| model.embed(query)).transpose()?;
     let context_query = (mode != Ranking::Semantic && blocks[0].matched_lines.is_some())
         .then(|| lexical::Query::new(&query_words));
@@ -431,7 +432,6 @@ pub(super) async fn run(
     args: &QueryArgs,
     function_context: bool,
     explain: bool,
-    encoder: &Encoder,
 ) -> laravel::Result<()> {
     crate::require!(!query.trim().is_empty(), "provide a non-empty query");
     crate::require!(
@@ -442,24 +442,27 @@ pub(super) async fn run(
     let root = argument
         .canonicalize()
         .context("resolving ripgrep search root")?;
+    let producer_directory = std::env::current_dir()?;
     let mut events = Events::default();
     if input == Path::new("-") {
-        read_events(io::stdin().lock(), &root, &argument, &mut events)?
+        read_events(
+            io::stdin().lock(),
+            &root,
+            &argument,
+            &producer_directory,
+            &mut events,
+        )?
     } else {
         read_events(
             File::open(input).with_context(|| format!("opening {}", input.display()))?,
             &root,
             &argument,
+            &producer_directory,
             &mut events,
         )?
     }
     let mut hits = load_blocks(&root, events.supplied, function_context)?;
-    let model = if hits.is_empty() || args.mode == Ranking::Lexical {
-        None
-    } else {
-        Some(encoder.load().await?)
-    };
-    rank(&mut hits, query, args.mode, explain, model.as_deref())?;
+    rank(&mut hits, query, args.mode, explain).await?;
     hits.truncate(args.limit);
     if args.json {
         emit_json(&serde_json::json!({"source": "worktree", "root": root, "hits": hits}))?;

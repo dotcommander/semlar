@@ -178,9 +178,13 @@ fn model_discovery_returns_usable_embedding_ids() -> Result<()> {
 fn indexed_directory_scope_matches_cli_and_http() -> Result<()> {
     let fixture = Fixture::new()?;
     let root = fixture.root("project")?;
-    let dir = "packages/worker";
-    let target = root.join(dir).join("queue/retry.rs");
-    let sibling = root.join("packages/worker-old");
+    let dir = "packages/src";
+    let target = root
+        .join("packages")
+        .join("src")
+        .join("queue")
+        .join("retry.rs");
+    let sibling = root.join("packages").join("src-old");
     for path in [
         target.parent().unwrap(),
         &sibling,
@@ -227,7 +231,7 @@ fn indexed_directory_scope_matches_cli_and_http() -> Result<()> {
                 command,
                 query,
                 "--dir",
-                "packages/worker/",
+                "packages/src/",
                 "--root",
                 root,
                 "--kind",
@@ -277,6 +281,18 @@ fn indexed_directory_scope_matches_cli_and_http() -> Result<()> {
             }
         }
     }
+    let (status, bytes) = server.post(
+        "/api/context",
+        &json!({
+            "query": query, "root": root, "dir": dir, "mode": "lexical", "budget_bytes": 512
+        }),
+    )?;
+    assert_eq!(status, 200, "{bytes}");
+    let context = bytes["context"].as_str().unwrap();
+    assert!(!context.is_empty() && context.len() <= 512);
+    assert_eq!(bytes["budget_unit"], "byte");
+    assert_eq!(bytes["used_bytes"], context.len());
+    assert!(bytes["tokenizer"].is_null());
     // The command is witnessed here, but its exact declaration is in the sibling.
     let (status, promoted) = server.post(
         "/api/search",
@@ -296,7 +312,14 @@ fn indexed_directory_scope_matches_cli_and_http() -> Result<()> {
         assert_eq!(status, 200, "{result}");
         assert_eq!(array(&result, "hits").len(), count);
         if count > 0 {
-            assert_eq!(result["hits"][0]["path"], format!("{root}/{dir}/item.rs"));
+            assert_eq!(
+                result["hits"][0]["path"],
+                std::path::Path::new(root)
+                    .join(dir)
+                    .join("item.rs")
+                    .to_str()
+                    .unwrap()
+            );
         }
     }
     let full = fixture.json(
@@ -516,7 +539,7 @@ fn batch_embeddings_preserve_order_and_wire_bits() -> Result<()> {
             .output()?;
         assert_eq!(
             serde_json::from_slice::<Value>(&health.stdout)?,
-            json!({"status":"ok", "model":model, "dim":dim})
+            json!({"status":"ok", "model":model, "dim":dim, "load_state":"unloaded"})
         );
         let (status, json) = server.post("/api/embed", &json!({"texts":texts,"kind":"query"}))?;
         assert_eq!(status, 200);
@@ -791,25 +814,15 @@ fn chunk_readme_round_trips_source_with_postgres_offline() -> Result<()> {
         cursor = end;
     }
     assert!(source[cursor..].trim().is_empty());
-    let packed = chunks
+    let embeddings = chunks
         .iter()
-        .find(|c| {
-            c["text"]
-                .as_str()
-                .unwrap()
-                .contains("returned packed float32 vectors")
+        .find(|chunk| {
+            chunk["text"].as_str().is_some_and(|text| {
+                text.contains("You get one vector per note, ready to compare.")
+            })
         })
-        .context("packed float32 passage")?;
-    assert_eq!(packed["symbol"], "Get embeddings for your app");
-    eprintln!(
-        "README: {} chunks, packed vectors at bytes {}..{}, lines {}–{}, {} tokens",
-        chunks.len(),
-        packed["start_byte"],
-        packed["end_byte"],
-        packed["start_line"],
-        packed["end_line"],
-        packed["tokens"]
-    );
+        .context("embeddings quickstart passage")?;
+    assert_eq!(embeddings["symbol"], "Get embeddings for your app");
     Ok(())
 }
 
@@ -1021,5 +1034,17 @@ fn embeddings_route_by_model_and_recover_when_assets_arrive() -> Result<()> {
             .0,
         422
     );
+    Ok(())
+}
+
+#[test]
+fn context_rejects_conflicting_budgets_without_assets_or_database() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let server = discovery_server(data.path())?;
+    let (status, body) = server.post(
+        "/api/context",
+        &json!({"query": "example", "mode": "lexical", "budget": 100, "budget_bytes": 512}),
+    )?;
+    assert_eq!(status, 422, "{body}");
     Ok(())
 }

@@ -2,25 +2,30 @@
 
 ## Run the public benchmark
 
-The [v0.8.1 fixture](fixtures/retrieval/public.json) asks three questions about Semlar itself. It records the source hashes and accepted lines for indexed-root selection, the matched-source budget, and regex search. The runner checks the frozen sources before indexing and verifies returned citations against their source text.
+The [v0.10.0 fixture](fixtures/retrieval/public.json) asks three questions about Semlar itself. It records the source hashes and accepted lines for indexed-root selection, the matched-source budget, and regex search. The runner checks the frozen sources before indexing and verifies returned citations against their source text.
 
 Use Rust 1.99 or later with Cargo and a C/C++ toolchain, Python 3, curl, and a local PostgreSQL server with pgvector. The example assumes your login role can create a disposable database and enable pgvector. Run it in a shell with the PostgreSQL command-line tools on your path.
 
 ```sh
-git clone --branch v0.8.1 --depth 1 https://github.com/dotcommander/semlar.git
+git clone --branch v0.10.0 --depth 1 https://github.com/dotcommander/semlar.git
 cd semlar
 cargo build --release --locked --bin semlar
-./scripts/setup-model --model potion-base-32M
-./scripts/setup-model --model potion-code-16M-v2
+target/release/semlar model install --model potion-base-32M
+target/release/semlar model install --model potion-code-16M-v2
 (
   set -e
+  config=$(mktemp)
+  trap 'rm -f "$config"' EXIT
   db="semlar_bench_$$"
   createdb -h localhost "$db"
-  trap 'dropdb -h localhost "$db"' EXIT
+  trap 'dropdb -h localhost "$db"; rm -f "$config"' EXIT
+  export SEMLAR_CONFIG="$config"
   export DATABASE_URL="postgresql://localhost/$db"
+  export SEMLAR_DATABASE_URL="$DATABASE_URL"
+  unset SEMLAR_MODEL_DIR
   target/release/semlar migrate --force
   python3 scripts/retrieval_bench.py --phase laravel --binary target/release/semlar \
-    --warmup-rounds 1 --rounds 1 --out benchmark-v0.8.1.json
+    --warmup-rounds 1 --rounds 1 --out benchmark-v0.10.0.json
 )
 ```
 

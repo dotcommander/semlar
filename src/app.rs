@@ -4,9 +4,12 @@ use crate::{config::ModelSettings, routes, services::Encoder};
 
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
+        .replace_env(crate::config::user::environment())
         .with_migrations(laravel::db::migrations!("database/migrations"))
         .with_commands(|commands, _| {
             commands.add::<crate::console::model::Model>();
+            commands.add::<crate::console::config::Config>();
+            commands.add::<crate::console::watch::Watch>();
             commands.add::<crate::console::model::Serve>();
         })
         .with_services(|app| {
@@ -18,6 +21,9 @@ pub fn configure() -> ApplicationBuilder {
                     Ok(crate::search_engine::PassageEngine)
                 });
             app.search().embed_with(|texts| async move {
+                if let Some(vectors) = crate::services::prepared_query(&texts) {
+                    return Ok(vectors.into_iter().map(Into::into).collect());
+                }
                 let encoder = laravel::resolve::<Encoder>().await?;
                 encoder.indexed_name()?;
                 let vectors = encoder.embed(texts).await?;

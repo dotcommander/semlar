@@ -1,8 +1,9 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use laravel::{axum::body::Bytes, container::Inject, prelude::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{search_model::ModelKind, services::Encoder};
+use crate::{search_model::Role, services::Encoder};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -64,7 +65,7 @@ struct Entry {
 #[derive(Serialize)]
 struct EmbeddingsResponse {
     object: &'static str,
-    model: &'static str,
+    model: String,
     data: Vec<Entry>,
     usage: Usage,
 }
@@ -83,14 +84,21 @@ fn invalid(message: impl std::fmt::Display, param: Option<&str>) -> Response {
 }
 
 pub(super) async fn models(encoder: Inject<Encoder>) -> Json<Value> {
-    let mut data = Vec::new();
-    for kind in ModelKind::ALL {
-        if let Ok(model) = encoder.load_kind(kind).await {
-            data.push(json!({
-                "id": model.name(), "object": "model", "owned_by": "semlar", "created": 0
-            }));
+    let names = match encoder.installed_names().await {
+        Ok(names) => names,
+        Err(error) => {
+            laravel::report(error);
+            Vec::new()
         }
-    }
+    };
+    let data: Vec<_> = names
+        .into_iter()
+        .map(|name| {
+            json!({
+                "id": name, "object": "model", "owned_by": "semlar", "created": 0
+            })
+        })
+        .collect();
     Json(json!({"object": "list", "data": data}))
 }
 
@@ -112,30 +120,28 @@ pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel
     }
     let name = request.model.as_str();
     let requested = (name != SDK_MODEL_ALIAS).then_some(name);
-    let selected = match encoder.embedding_kind(requested) {
+    let selected = match encoder.embedding_name(requested).await {
         Ok(kind) => kind,
         Err(err) => return Ok(invalid(err, Some("model"))),
     };
-    if request
-        .dimensions
-        .is_some_and(|d| d != selected.dimensions())
+
+    if let Some(expected) = encoder.model_dimensions(&selected).await
+        && request
+            .dimensions
+            .is_some_and(|dimensions| dimensions != expected)
     {
         return Ok(invalid(
-            format!(
-                "dimensions must be {} for {}",
-                selected.dimensions(),
-                selected.name()
-            ),
+            format!("dimensions must be {expected} for {selected}"),
             Some("dimensions"),
         ));
     }
 
-    let model = match encoder.load_kind(selected).await {
+    let model = match encoder.load_named(&selected).await {
         Ok(model) => model,
         Err(err) => {
             laravel::report(err);
             return Ok(Json(json!({"error": {
-                "message": super::unavailable_model(selected), "type": "server_error",
+                "message": super::unavailable_model(&selected), "type": "server_error",
                 "param": "model", "code": "model_unavailable"
             }}))
             .with_status(503));
@@ -143,12 +149,11 @@ pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel
     };
     let identity = model.identity().to_owned();
     let response = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let prompt_tokens = texts
-            .iter()
-            .map(|text| model.tokens(text))
-            .sum::<anyhow::Result<usize>>()?;
-        let data = model
-            .embed_batch(&texts)?
+        let encoded = model.encode_batch(&texts, Role::Document)?;
+        let prompt_tokens = encoded.token_counts.iter().sum();
+        let truncated = serde_json::to_string(&encoded.truncated_indices)?;
+        let data = encoded
+            .vectors
             .into_iter()
             .enumerate()
             .map(|(index, row)| {
@@ -156,7 +161,7 @@ pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel
                     Encoding::Float => Vector::Float(row),
                     Encoding::Base64 => {
                         let bytes: Vec<_> = row.into_iter().flat_map(f32::to_le_bytes).collect();
-                        Vector::Base64(base64(&bytes))
+                        Vector::Base64(STANDARD.encode(bytes))
                     }
                 };
                 Entry {
@@ -166,40 +171,22 @@ pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel
                 }
             })
             .collect();
-        Ok(EmbeddingsResponse {
-            object: "list",
-            model: model.name(),
-            data,
-            usage: Usage {
-                prompt_tokens,
-                total_tokens: prompt_tokens,
+        Ok((
+            EmbeddingsResponse {
+                object: "list",
+                model: model.name().to_owned(),
+                data,
+                usage: Usage {
+                    prompt_tokens,
+                    total_tokens: prompt_tokens,
+                },
             },
-        })
+            truncated,
+        ))
     })
     .await??;
-    Ok(Json(response)
+    Ok(Json(response.0)
         .into_response()
-        .with_header("x-semlar-model-identity", identity))
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut encoded = String::with_capacity(4 * bytes.len().div_ceil(3));
-    for chunk in bytes.chunks(3) {
-        let bits = u32::from_be_bytes([
-            0,
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ]);
-        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            let c = if i <= chunk.len() {
-                ALPHABET[((bits >> shift) & 63) as usize]
-            } else {
-                b'='
-            };
-            encoded.push(char::from(c));
-        }
-    }
-    encoded
+        .with_header("x-semlar-model-identity", identity)
+        .with_header("x-semlar-truncated-indices", response.1))
 }

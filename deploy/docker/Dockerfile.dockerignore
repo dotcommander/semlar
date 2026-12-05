@@ -1,0 +1,14 @@
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!vendor/
+!vendor/**
+!database/
+!database/**
+!scripts/
+!scripts/**
+!src/
+!src/**
+!benches/
+!benches/**

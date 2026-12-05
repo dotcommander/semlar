@@ -24,7 +24,8 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokenizers::{
-    Tokenizer, models::ModelWrapper, normalizers::NormalizerWrapper, pre_tokenizers::PreTokenizerWrapper,
+    Tokenizer, models::ModelWrapper, normalizers::NormalizerWrapper,
+    pre_tokenizers::PreTokenizerWrapper,
 };
 use unicode_categories::UnicodeCategories;
 use unicode_normalization_alignments::UnicodeNormalization;
@@ -265,7 +266,12 @@ impl FastWordPiece {
             added_token_first_bytes[content.as_bytes()[0] as usize] = true;
         }
         let newline_separates_tokens = added_tokens.iter().all(|(text, _)| !text.contains('\n'));
-        let added_tokens = DoubleArrayTrie::build(added_tokens.iter().map(|(k, id)| (k.as_bytes(), *id)).collect());
+        let added_tokens = DoubleArrayTrie::build(
+            added_tokens
+                .iter()
+                .map(|(k, id)| (k.as_bytes(), *id))
+                .collect(),
+        );
 
         let mut single_byte = [-1_i32; 128];
         for (b, slot) in single_byte.iter_mut().enumerate() {
@@ -280,7 +286,8 @@ impl FastWordPiece {
                 .strip_prefix(continuing_subword_prefix.as_bytes())
                 .map(|rest| (rest, id))
         }));
-        let vocab = DoubleArrayTrie::build(vocab.iter().map(|(k, &id)| (k.as_bytes(), id)).collect());
+        let vocab =
+            DoubleArrayTrie::build(vocab.iter().map(|(k, &id)| (k.as_bytes(), id)).collect());
         let continuation = vocab.walk(continuing_subword_prefix.as_bytes());
         let cont = if continuation == NONE {
             PieceTable::build([])
@@ -349,6 +356,31 @@ impl FastWordPiece {
         NORMALIZED.with_borrow_mut(|scratch| self.encode_ids_with(text, out, scratch));
     }
 
+    /// Count the complete input while pooling the legacy character prefix.
+    /// Whitespace boundaries let the head and tail be tokenized once. Only the
+    /// lexical unit intersecting the cutoff needs both its complete spelling
+    /// and its clipped spelling, since clipping can change WordPiece IDs.
+    pub(crate) fn encode_prefix_counted(&self, text: &str, cutoff: usize) -> (Vec<u32>, usize) {
+        let before = text[..cutoff]
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| matches!(ch, ' ' | '\t' | '\n' | '\r'))
+            .map_or(0, |(at, ch)| at + ch.len_utf8());
+        let after = text[cutoff..]
+            .char_indices()
+            .find(|(_, ch)| matches!(ch, ' ' | '\t' | '\n' | '\r'))
+            .map_or(text.len(), |(at, _)| cutoff + at);
+        let mut prefix = Vec::new();
+        self.encode_ids_into(&text[..before], &mut prefix);
+        let mut middle = Vec::new();
+        self.encode_ids_into(&text[before..after], &mut middle);
+        let mut tail = Vec::new();
+        self.encode_ids_into(&text[after..], &mut tail);
+        let original = prefix.len() + middle.len() + tail.len();
+        self.encode_ids_into(&text[before..cutoff], &mut prefix);
+        (prefix, original)
+    }
+
     fn encode_ids_with(&self, text: &str, out: &mut Vec<u32>, scratch: &mut String) {
         // Split on added tokens (leftmost-longest), then run the BERT
         // pipeline on each span of ordinary text between them.
@@ -400,7 +432,12 @@ impl FastWordPiece {
     /// themselves (up to lowercasing), fusing normalization, pre-tokenization
     /// and lookup into one pass. Returns the rest of `span`, starting at the
     /// word holding the first byte it cannot handle, or `None` when done.
-    fn encode_ascii<'s>(&self, span: &'s str, out: &mut Vec<u32>, scratch: &mut String) -> Option<&'s str> {
+    fn encode_ascii<'s>(
+        &self,
+        span: &'s str,
+        out: &mut Vec<u32>,
+        scratch: &mut String,
+    ) -> Option<&'s str> {
         let bytes = span.as_bytes();
         let lowercase = self.norm.lowercase;
         let mut i = 0;
@@ -440,7 +477,8 @@ impl FastWordPiece {
             }
 
             let end = i + n;
-            let whole = end == bytes.len() || matches!(self.byte_class[bytes[end] as usize], SPACE | PUNCT);
+            let whole =
+                end == bytes.len() || matches!(self.byte_class[bytes[end] as usize], SPACE | PUNCT);
             if whole && n <= self.fast_limit {
                 match self.first.get(lo, hi, n) {
                     Some(id) => out.push(id),
@@ -462,7 +500,13 @@ impl FastWordPiece {
     /// WordPiece it; a leading punctuation char is a word of its own and
     /// leading whitespace is skipped. Returns where the word ends, or `None`,
     /// with nothing emitted, when a char needs the full normalizer.
-    fn encode_word(&self, span: &str, start: usize, out: &mut Vec<u32>, word: &mut String) -> Option<usize> {
+    fn encode_word(
+        &self,
+        span: &str,
+        start: usize,
+        out: &mut Vec<u32>,
+        word: &mut String,
+    ) -> Option<usize> {
         let bytes = span.as_bytes();
         word.clear();
         let mut j = start;
@@ -471,7 +515,11 @@ impl FastWordPiece {
             let (kind, size, normalized): (u8, usize, &str) = if b < 0x80 {
                 match self.byte_class[b as usize] {
                     WORD => {
-                        word.push(if self.norm.lowercase { b.to_ascii_lowercase() } else { b } as char);
+                        word.push(if self.norm.lowercase {
+                            b.to_ascii_lowercase()
+                        } else {
+                            b
+                        } as char);
                         j += 1;
                         continue;
                     }
@@ -561,7 +609,9 @@ impl FastWordPiece {
     /// exceeds `max_input_chars_per_word`) maps to a single unk token.
     fn word_to_ids(&self, word: &str, out: &mut Vec<u32>) {
         // Rune count never exceeds byte length, so short words skip the scan.
-        if word.len() > self.max_input_chars_per_word && word.chars().count() > self.max_input_chars_per_word {
+        if word.len() > self.max_input_chars_per_word
+            && word.chars().count() > self.max_input_chars_per_word
+        {
             self.push_unk(out);
             return;
         }
@@ -727,7 +777,9 @@ impl BertFlags {
     }
 
     fn normalize_other(&self, input: &str, out: &mut String) {
-        let staged = input.chars().flat_map(|c| self.stage(c).into_iter().flatten());
+        let staged = input
+            .chars()
+            .flat_map(|c| self.stage(c).into_iter().flatten());
         if self.strip_accents {
             // NFD, drop nonspacing marks, then (optionally) lowercase; left
             // decomposed, matching HuggingFace.
@@ -751,7 +803,9 @@ impl BertFlags {
     /// The shared [`CharMap`] for these flags, built on first use.
     fn char_map(self) -> CharMap {
         static TABLES: [OnceLock<Box<[Mapped]>>; 16] = [const { OnceLock::new() }; 16];
-        CharMap(TABLES[self.index()].get_or_init(|| (0..0x10000).map(|cp| self.map_char(cp)).collect()))
+        CharMap(
+            TABLES[self.index()].get_or_init(|| (0..0x10000).map(|cp| self.map_char(cp)).collect()),
+        )
     }
 
     /// The [`Mapped`] normalization of one BMP char, when normalizing it
@@ -803,7 +857,9 @@ impl BertFlags {
     /// The shared [`CharClasses`] table for these flags, built on first use.
     fn char_classes(self) -> CharClasses {
         static TABLES: [OnceLock<Box<[u8]>>; 16] = [const { OnceLock::new() }; 16];
-        CharClasses(TABLES[self.index()].get_or_init(|| (0..0x10000).map(|cp| self.classify(cp)).collect()))
+        CharClasses(
+            TABLES[self.index()].get_or_init(|| (0..0x10000).map(|cp| self.classify(cp)).collect()),
+        )
     }
 
     fn classify(self, cp: u32) -> u8 {
@@ -811,7 +867,11 @@ impl BertFlags {
             return OTHER;
         };
         if self.strip_accents
-            && (canonical_combining_class(c) != 0 || std::iter::once(c).nfd().map(|(c, _)| c).ne(std::iter::once(c)))
+            && (canonical_combining_class(c) != 0
+                || std::iter::once(c)
+                    .nfd()
+                    .map(|(c, _)| c)
+                    .ne(std::iter::once(c)))
         {
             return OTHER;
         }
@@ -917,7 +977,9 @@ fn fixed_length_from_json(p: &PreTokenizerJson) -> Option<Option<usize>> {
     match (p.kind.as_str(), p.pretokenizers.as_deref()) {
         ("BertPreTokenizer", _) => Some(None),
         ("Sequence", Some([bert])) if bert.kind == "BertPreTokenizer" => Some(None),
-        ("Sequence", Some([bert, fixed])) if bert.kind == "BertPreTokenizer" && fixed.kind == "FixedLength" => {
+        ("Sequence", Some([bert, fixed]))
+            if bert.kind == "BertPreTokenizer" && fixed.kind == "FixedLength" =>
+        {
             match fixed.length.unwrap_or(5) {
                 0 => None,
                 n => Some(Some(n)),
@@ -1096,10 +1158,10 @@ mod tests {
             "一鿿㐀䶿",                                          // BMP CJK range endpoints
             "\u{9FA5}\u{9FA6}\u{4DB5}\u{4DB6}\u{33FF}\u{4DFF}",  // plain-ideograph range edges
             "字\u{0301}字\u{0323}\u{0301}é字ÀB字\u{3000}字，字", // marks, accents, spaces, punctuation next to ideographs
-            "𠀀 𪛖 豈",                                          // ext-B (U+20000) + compatibility (U+F900)
-            "你好world世界",                                     // CJK adjacent to latin, no spaces
-            "，。、！？；：",                                    // fullwidth/CJK punctuation (category Po → isolate)
-            "こんにちは カタカナ 안녕하세요",                    // kana + hangul: must NOT be space-wrapped
+            "𠀀 𪛖 豈",                       // ext-B (U+20000) + compatibility (U+F900)
+            "你好world世界",                  // CJK adjacent to latin, no spaces
+            "，。、！？；：",                 // fullwidth/CJK punctuation (category Po → isolate)
+            "こんにちは カタカナ 안녕하세요", // kana + hangul: must NOT be space-wrapped
             // --- punctuation isolation: ASCII vs Unicode P vs Unicode symbol ---
             "a≤b x→y n≠m", // Sm math symbols: NOT punctuation → stay in word
             "«guillemets» \u{201c}smart\u{201d} \u{2018}quotes\u{2019}", // Pi/Pf → isolate
@@ -1114,8 +1176,8 @@ mod tests {
             "thumbs 👍🏽 skintone", // emoji + skin-tone modifier
             // --- WordPiece internals: subwords, unk, max_input_chars ---
             "internationalization preprocessing tokenization playing", // multi-## splits
-            "ᚠᚢᚦ 𐐀𐐁 zzqxjk",                                           // runic/deseret/rare → unk path
-            "🎉party mixed🔥emoji",                                    // unk char glued to word
+            "ᚠᚢᚦ 𐐀𐐁 zzqxjk",        // runic/deseret/rare → unk path
+            "🎉party mixed🔥emoji", // unk char glued to word
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // 100 chars: at boundary
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // 101 chars: exceeds → unk
             "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字", // long multibyte: byte-len ≫ char-len (exercises the byte shortcut)
@@ -1141,7 +1203,11 @@ mod tests {
         let ft = FastWordPiece::from_tokenizer(&tok).expect("fixture is a WordPiece pipeline");
 
         for text in corpus() {
-            let want: Vec<u32> = tok.encode_fast(text, false).expect("crate encode").get_ids().to_vec();
+            let want: Vec<u32> = tok
+                .encode_fast(text, false)
+                .expect("crate encode")
+                .get_ids()
+                .to_vec();
             let got = ft.encode_ids(text);
             assert_eq!(got, want, "token-id mismatch for {text:?}");
         }
@@ -1158,7 +1224,11 @@ mod tests {
         let ft = FastWordPiece::from_tokenizer(&tok).expect("fixture is a WordPiece pipeline");
 
         for text in ["ZZQX", "zzqx", "a ZzQx b zzqxs"] {
-            let want: Vec<u32> = tok.encode_fast(text, false).expect("crate encode").get_ids().to_vec();
+            let want: Vec<u32> = tok
+                .encode_fast(text, false)
+                .expect("crate encode")
+                .get_ids()
+                .to_vec();
             assert_eq!(ft.encode_ids(text), want, "token-id mismatch for {text:?}");
         }
     }
@@ -1180,10 +1250,17 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/test-model-int8/tokenizer.json"
         );
-        let base: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let base: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let mut texts: Vec<String> = corpus().into_iter().map(String::from).collect();
         texts.extend(noise(500));
-        for length in [serde_json::Value::Null, 1.into(), 3.into(), 7.into(), 100.into()] {
+        for length in [
+            serde_json::Value::Null,
+            1.into(),
+            3.into(),
+            7.into(),
+            100.into(),
+        ] {
             let mut json = base.clone();
             with_fixed_length(&mut json, length);
             let json = json.to_string();
@@ -1206,11 +1283,15 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/test-model-int8/tokenizer.json"
         );
-        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let added = json["added_tokens"].as_array_mut().unwrap();
         let in_vocab = added[0].clone();
         added.clear();
-        for (i, content) in ["zzqx", "", "你好", "", "你好世", "qqq"].into_iter().enumerate() {
+        for (i, content) in ["zzqx", "", "你好", "", "你好世", "qqq"]
+            .into_iter()
+            .enumerate()
+        {
             let mut t = in_vocab.clone();
             if !content.is_empty() {
                 t["content"] = content.into();
@@ -1223,7 +1304,9 @@ mod tests {
         let bytes = json.to_string();
         assert_json_matches_tokenizer(bytes.as_bytes());
         let tok = Tokenizer::from_str(&bytes).expect("build tokenizer");
-        let texts: Vec<String> = ["zzqx 你好世界 qqq", "你好世 [UNK] zzqxqqq"].map(String::from).into();
+        let texts: Vec<String> = ["zzqx 你好世界 qqq", "你好世 [UNK] zzqxqqq"]
+            .map(String::from)
+            .into();
         assert_matches_crate(&tok, &texts);
     }
 
@@ -1233,7 +1316,8 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/test-model-int8/tokenizer.json"
         );
-        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let declines = |edit: &dyn Fn(&mut serde_json::Value)| {
             let mut json = json.clone();
             edit(&mut json);
@@ -1246,8 +1330,7 @@ mod tests {
         assert!(!declines(&|j| with_fixed_length(j, 4.into())));
         assert!(declines(&|j| with_fixed_length(j, 0.into())));
         assert!(!declines(&|j| {
-            j["pre_tokenizer"] =
-                serde_json::json!({"type": "Sequence", "pretokenizers": [{"type": "BertPreTokenizer"}]});
+            j["pre_tokenizer"] = serde_json::json!({"type": "Sequence", "pretokenizers": [{"type": "BertPreTokenizer"}]});
         }));
         assert!(declines(&|j| {
             j["pre_tokenizer"] = serde_json::json!({"type": "Sequence", "pretokenizers": [
@@ -1270,18 +1353,21 @@ mod tests {
         let chars: Vec<char> = (0x80..0x10000).filter_map(char::from_u32).collect();
         let mut vocab = serde_json::Map::new();
         vocab.insert("[UNK]".into(), 0.into());
-        for c in (0x20..0x7f).filter_map(char::from_u32).chain(chars.iter().copied()) {
+        for c in (0x20..0x7f)
+            .filter_map(char::from_u32)
+            .chain(chars.iter().copied())
+        {
             for piece in [c.to_string(), format!("##{c}")] {
                 let id = vocab.len();
                 vocab.entry(piece).or_insert(id.into());
             }
         }
         let mut texts = every_bmp_char();
-        texts.extend(
-            chars
-                .chunks(16)
-                .map(|c| c.iter().map(|&c| format!("ab{c}cd {c} x{c}{c}y. ")).collect()),
-        );
+        texts.extend(chars.chunks(16).map(|c| {
+            c.iter()
+                .map(|&c| format!("ab{c}cd {c} x{c}{c}y. "))
+                .collect()
+        }));
         std::thread::scope(|scope| {
             for flags in flag_combinations() {
                 let (vocab, texts) = (&vocab, &texts);
@@ -1461,13 +1547,21 @@ mod tests {
         // [clean_text, strip_accents]; handle_chinese_chars on, lowercase off.
         let cases: &[(&str, [bool; 2], &str)] = &[
             // U+1D16D (ccc 226) and U+1D165 (ccc 216): spacing marks.
-            ("q\u{1D16D}\u{0001}\u{1D165}z", [true, true], "q\u{1D165}\u{1D16D}z"),
+            (
+                "q\u{1D16D}\u{0001}\u{1D165}z",
+                [true, true],
+                "q\u{1D165}\u{1D16D}z",
+            ),
             (
                 "q\u{1D16D}\u{0001}\u{1D165}z",
                 [false, true],
                 "q\u{1D16D}\u{0001}\u{1D165}z",
             ),
-            ("q\u{1D16D}\u{0001}\u{1D165}z", [true, false], "q\u{1D16D}\u{1D165}z"),
+            (
+                "q\u{1D16D}\u{0001}\u{1D165}z",
+                [true, false],
+                "q\u{1D16D}\u{1D165}z",
+            ),
             (
                 "q\u{1D16D}\u{0001}\u{1D165}z",
                 [false, false],
@@ -1475,7 +1569,11 @@ mod tests {
             ),
             ("x\u{0301}\u{0323}y", [true, false], "x\u{0301}\u{0323}y"),
             ("x\u{0301}\u{0323}y", [true, true], "xy"),
-            ("x\u{0301}\u{0001}\u{0323}y", [true, false], "x\u{0301}\u{0323}y"),
+            (
+                "x\u{0301}\u{0001}\u{0323}y",
+                [true, false],
+                "x\u{0301}\u{0323}y",
+            ),
             (
                 "x\u{0301}\u{0001}\u{0323}y",
                 [false, false],
@@ -1542,10 +1640,19 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/test-model-float32/tokenizer.json"
         );
-        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         json["model"]["max_input_chars_per_word"] = 0.into();
         let tok = Tokenizer::from_str(&json.to_string()).unwrap();
-        let texts = ["!", "hello, world!", "a.b", "(x) [y] {z}", "café! 你好。", "Ünïcödé?!"].map(String::from);
+        let texts = [
+            "!",
+            "hello, world!",
+            "a.b",
+            "(x) [y] {z}",
+            "café! 你好。",
+            "Ünïcödé?!",
+        ]
+        .map(String::from);
         assert!(
             tok.encode_fast("!", false)
                 .unwrap()
@@ -1569,7 +1676,9 @@ mod tests {
                       "vocab": {"[UNK]": 0, "play": 1, "##ing": 2, "play": 3, "##s": 4, "##ing": 5, "p": 6}}
         }"###;
         let tok = Tokenizer::from_str(json).expect("build tokenizer");
-        let texts: Vec<String> = ["play", "playing plays", "pplay", "ping"].map(String::from).into();
+        let texts: Vec<String> = ["play", "playing plays", "pplay", "ping"]
+            .map(String::from)
+            .into();
         assert_matches_crate(&tok, &texts);
         assert_json_matches_tokenizer(json.as_bytes());
     }
@@ -1608,7 +1717,13 @@ mod tests {
         };
         let tok = Tokenizer::from_file(&path).expect("load cached tokenizer");
         assert_json_matches_tokenizer(&std::fs::read(&path).expect("read cached tokenizer"));
-        texts.extend(["一个可以使用的模型", "军队回答日至成分合并或是运营多年皇家免费"].map(String::from));
+        texts.extend(
+            [
+                "一个可以使用的模型",
+                "军队回答日至成分合并或是运营多年皇家免费",
+            ]
+            .map(String::from),
+        );
         texts.push("字".repeat(250));
         texts.push("a".repeat(250));
         assert_matches_crate(&tok, &texts);
@@ -1621,7 +1736,10 @@ mod tests {
         let (ft, median) = FastWordPiece::from_json(bytes).expect("WordPiece pipeline");
         assert_eq!(Some(&ft), FastWordPiece::from_tokenizer(&tok).as_ref());
         let vocab = tok.get_vocab(false);
-        assert_eq!(median, median_token_length(vocab.keys().map(String::as_str)));
+        assert_eq!(
+            median,
+            median_token_length(vocab.keys().map(String::as_str))
+        );
     }
 
     #[test]
@@ -1639,23 +1757,31 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/test-model-int8/tokenizer.json"
         );
-        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let declines = |edit: &dyn Fn(&mut serde_json::Value)| {
             let mut json = json.clone();
             edit(&mut json);
             FastWordPiece::from_json(json.to_string().as_bytes()).is_none()
         };
         assert!(!declines(&|_| {}));
-        assert!(declines(&|j| j["added_tokens"][0]["normalized"] = true.into()));
+        assert!(declines(
+            &|j| j["added_tokens"][0]["normalized"] = true.into()
+        ));
         assert!(declines(&|j| {
             let first = j["added_tokens"][0].clone();
             j["added_tokens"].as_array_mut().unwrap().push(first);
         }));
-        assert!(declines(&|j| j["model"]["unk_token"] = "[NOT IN VOCAB]".into()));
+        assert!(declines(
+            &|j| j["model"]["unk_token"] = "[NOT IN VOCAB]".into()
+        ));
         assert!(declines(&|j| j["normalizer"]["type"] = "Lowercase".into()));
         assert!(declines(&|j| j["pre_tokenizer"] = serde_json::Value::Null));
         assert!(declines(&|j| {
-            j["model"].as_object_mut().unwrap().remove("max_input_chars_per_word");
+            j["model"]
+                .as_object_mut()
+                .unwrap()
+                .remove("max_input_chars_per_word");
         }));
     }
 

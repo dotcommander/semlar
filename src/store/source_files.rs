@@ -55,10 +55,10 @@ mod platform {
             Ok(())
         }
 
-        pub fn open_file(
+        pub(super) fn open_regular_file(
             &self,
             relative: &Path,
-            admitted: &Metadata,
+            admitted: Option<&Metadata>,
             walked_inode: Option<u64>,
         ) -> io::Result<std::fs::File> {
             let mut directory = self.directory.try_clone()?;
@@ -79,10 +79,12 @@ mod platform {
                 let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
                 let file = File::from(openat(&directory, name, flags, Mode::empty())?);
                 let opened = file.metadata()?;
-                if !admitted.is_file()
-                    || !opened.is_file()
-                    || opened.dev() != admitted.dev()
-                    || opened.ino() != admitted.ino()
+                if !opened.is_file()
+                    || admitted.is_some_and(|metadata| {
+                        !metadata.is_file()
+                            || opened.dev() != metadata.dev()
+                            || opened.ino() != metadata.ino()
+                    })
                     || walked_inode.is_some_and(|inode| inode != opened.ino())
                 {
                     return Err(io::Error::new(
@@ -158,10 +160,10 @@ mod platform {
             Ok(())
         }
 
-        pub fn open_file(
+        pub(super) fn open_regular_file(
             &self,
             relative: &Path,
-            admitted: &Metadata,
+            admitted: Option<&Metadata>,
             _walked_inode: Option<u64>,
         ) -> io::Result<std::fs::File> {
             let mut directory = self.directory.try_clone()?;
@@ -182,7 +184,7 @@ mod platform {
                 options.read(true).follow(FollowSymlinks::No);
                 let file = directory.open_with(name, &options)?;
                 let opened = file.metadata()?;
-                if !admitted.is_file()
+                if admitted.is_some_and(|metadata| !metadata.is_file())
                     || !expected.is_file()
                     || !opened.is_file()
                     || !same_file(&expected, &opened)
@@ -204,7 +206,34 @@ mod platform {
 
 pub(crate) use platform::SourceRoot;
 
+/// Per-file limit for optional worktree evidence and ripgrep source reads.
+pub(crate) const FILE_BYTES: u64 = 8 << 20;
+
+pub(crate) fn verified_text(root: &Path, path: &Path, hash: &str) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let held = SourceRoot::open(root).ok()?;
+    let file = held.open_regular_file(relative, None, None).ok()?;
+    if file.metadata().ok()?.len() > FILE_BYTES {
+        return None;
+    }
+    let bytes = read_bytes(file, FILE_BYTES).ok()?;
+    held.verify_path(root).ok()?;
+    if blake3::hash(&bytes).to_hex().as_str() != hash {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 impl SourceRoot {
+    pub fn open_file(
+        &self,
+        relative: &Path,
+        admitted: &Metadata,
+        walked_inode: Option<u64>,
+    ) -> io::Result<std::fs::File> {
+        self.open_regular_file(relative, Some(admitted), walked_inode)
+    }
+
     pub fn read_limited(
         &self,
         relative: &Path,

@@ -19,7 +19,7 @@ pub(super) struct Answer {
 #[command("ask")]
 async fn ask(question: Option<String>) -> laravel::Result<()> {
     let question = question.unwrap_or_default();
-    let parsed = rg_search::LocalQuestion::new(&question).map_err(|_| anyhow::anyhow!(
+    let parsed = rg_search::question::Query::new(&question).map_err(|_| anyhow::anyhow!(
         "Provide a question with searchable terms, for example: semlar ask 'When do retries stop?'"
     ))?;
     let cwd = std::env::current_dir()?;
@@ -29,7 +29,7 @@ async fn ask(question: Option<String>) -> laravel::Result<()> {
             if let Err(reason) = other {
                 eprintln!("{reason}; using local search.");
             }
-            rg_search::find_question(&question, &parsed)?
+            rg_search::find_question(&question, &parsed).await?
         }
     };
     let mut out = io::stdout().lock();

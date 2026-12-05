@@ -20,8 +20,8 @@ macro_rules! require {
 pub(crate) use require;
 
 pub mod analog;
-pub mod call_sites;
 mod app;
+pub mod call_sites;
 mod cluster;
 mod config;
 mod console;
@@ -64,6 +64,13 @@ pub fn default_model_dir() -> Result<PathBuf> {
     Ok(root.join("sem-rs/models").join(MODEL))
 }
 
+/// Keep the pinned base tokenizer compatible with sugarme v0.3.0.
+fn base_tokenizer_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut tokenizer: serde_json::Value = serde_json::from_slice(bytes)?;
+    tokenizer["normalizer"]["strip_accents"] = false.into();
+    Ok(serde_json::to_vec(&tokenizer)?)
+}
+
 pub struct Embedder(StaticModel);
 
 impl Embedder {
@@ -83,12 +90,13 @@ impl Embedder {
     }
 
     fn from_assets(tokenizer: &[u8], weights: &[u8], config: &[u8]) -> Result<Self> {
-        // sugarme v0.3.0 resolves the pinned null strip_accents setting to false.
-        let mut tokenizer: serde_json::Value = serde_json::from_slice(tokenizer)?;
-        tokenizer["normalizer"]["strip_accents"] = false.into();
-        let model =
-            StaticModel::from_bytes(serde_json::to_vec(&tokenizer)?, weights, config, Some(true))?
-                .retain_unknown_row()?;
+        let model = StaticModel::from_bytes(
+            base_tokenizer_bytes(tokenizer)?,
+            weights,
+            config,
+            Some(true),
+        )?
+        .retain_unknown_row()?;
         ensure!(
             model.dim() == DIM,
             "expected {DIM} dimensions, found {}",
@@ -117,7 +125,12 @@ impl Embedder {
         }
         // Go's pinned tokenizer frames with [CLS]=2 and [SEP]=3 before taking 256 IDs.
         search_model::ordered_batch(texts, |text| {
-            self.0.encode_wordpiece_framed(text, 2, 3, 256)
+            let vector = self.0.encode_wordpiece_framed(text, 2, 3, 256)?;
+            ensure!(
+                vector.iter().all(|value| value.is_finite()),
+                "model produced nonfinite values"
+            );
+            Ok(vector)
         })
     }
 }

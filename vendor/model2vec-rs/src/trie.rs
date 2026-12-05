@@ -66,7 +66,10 @@ impl DoubleArrayTrie {
         pieces.sort_unstable();
         pieces.dedup_by(|a, b| a.0 == b.0);
 
-        let mut nodes = vec![Node { parent: NONE, ..FREE }];
+        let mut nodes = vec![Node {
+            parent: NONE,
+            ..FREE
+        }];
         let mut used = vec![true];
         let mut candidates = Candidates::default();
         candidates.remove(0);
@@ -131,7 +134,10 @@ impl DoubleArrayTrie {
                 queue.push_back((slot as u32, depth + 1, lo, hi));
             }
         }
-        assert!(nodes.len() < NONE as usize, "vocabulary trie exceeds 32-bit offsets");
+        assert!(
+            nodes.len() < NONE as usize,
+            "vocabulary trie exceeds 32-bit offsets"
+        );
         // Pad so `base + byte` is always in bounds.
         nodes.resize(nodes.len() + 256, FREE);
         DoubleArrayTrie { nodes }
@@ -205,7 +211,9 @@ mod tests {
 
     #[test]
     fn matches_a_map() {
-        let words = ["a", "ab", "abc", "b", "##b", "##bc", "héllo", "\u{ff}", "zz", "z"];
+        let words = [
+            "a", "ab", "abc", "b", "##b", "##bc", "héllo", "\u{ff}", "zz", "z",
+        ];
         let pieces: Vec<(&[u8], u32)> = words
             .iter()
             .enumerate()
@@ -227,7 +235,12 @@ mod tests {
 
     #[test]
     fn duplicate_keys_keep_the_smallest_id() {
-        let trie = DoubleArrayTrie::build(vec![(b"ab".as_slice(), 7), (b"ab", 3), (b"a", 1), (b"ab", 5)]);
+        let trie = DoubleArrayTrie::build(vec![
+            (b"ab".as_slice(), 7),
+            (b"ab", 3),
+            (b"a", 1),
+            (b"ab", 5),
+        ]);
         assert_eq!(trie.get(b"ab"), 3);
         assert_eq!(trie.get(b"a"), 1);
     }

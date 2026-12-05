@@ -1,6 +1,6 @@
 -- Only the neighboring characters cross the database boundary. Rust applies
 -- the same Unicode identifier rules to each non-overlapping literal match.
-SELECT p.id, p.kind = 'code' AND EXISTS (
+SELECT p.id,p.path,p.start_line,p.end_line, p.kind = 'code' AND EXISTS (
     SELECT 1 FROM passage_calls c
     WHERE c.passage_id = p.id AND c.model = $3 AND c.root = p.root AND c.name = $2
 ) AS calls_target, m.before_char, m.after_char

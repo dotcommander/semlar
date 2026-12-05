@@ -123,6 +123,12 @@ pub(crate) async fn context(
     } else {
         print!("{}", result.context);
         println!("Review coverage: {}", result.status);
+        if result.omitted_sources_is_lower_bound {
+            println!(
+                "Optional evidence lookup reached its limit. More evidence may exist. Omitted sources at least {}.",
+                result.omitted_sources
+            );
+        }
         for hunk in &result.hunks {
             println!(
                 "  {}:{} {}{}",
@@ -151,12 +157,22 @@ pub(crate) async fn review(
     budget_bytes: Option<usize>,
     budget_tokens: Option<usize>,
     json: bool,
+    refresh: bool,
     encoder: &Encoder,
 ) -> laravel::Result<()> {
     let patch = read_patch(io::stdin().lock())?;
-    let tokenizer = budget_tokens
-        .map(|_| patch_first::tokenizer(encoder.name(), encoder.directory()))
-        .transpose()?;
+    let tokenizer = if budget_tokens.is_some() {
+        let name = encoder.name().to_owned();
+        let directory = encoder.directory().map(Path::to_owned);
+        Some(
+            tokio::task::spawn_blocking(move || {
+                patch_first::tokenizer(&name, directory.as_deref())
+            })
+            .await??,
+        )
+    } else {
+        None
+    };
     let result = patch_first::review_with_question(
         &patch,
         root,
@@ -164,6 +180,7 @@ pub(crate) async fn review(
         budget_tokens.or(budget_bytes).unwrap_or(64 * 1024),
         encoder.name(),
         tokenizer.as_ref(),
+        refresh.then_some(encoder),
     )
     .await?;
     if json {
@@ -176,6 +193,12 @@ pub(crate) async fn review(
             result.hunks.len()
         );
         println!("Index evidence {}", result.index_evidence.status);
+        if result.index_evidence.omitted_sources_is_lower_bound {
+            println!(
+                "Optional evidence lookup reached its limit. More evidence may exist. Omitted sources at least {}.",
+                result.index_evidence.omitted_sources.unwrap_or(0)
+            );
+        }
         if let Some(reason) = &result.index_evidence.reason {
             println!("  {reason}");
         }

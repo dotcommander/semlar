@@ -47,7 +47,7 @@ Usage: semlar [COMMAND] [OPTIONS]
 {heading}Explore further{heading:#}
   semlar search --help           Indexed ranking, filters and batch queries
   semlar help COMMAND            Arguments and options for one command
-  semlar list                    Browse Semlar commands
+  semlar list                    Browse commands by workflow
   semlar --version               Semlar package version"
     )
 }

@@ -22,6 +22,9 @@ pub struct IndexEvidence {
     pub status: String,
     pub reason: Option<String>,
     pub hunks: Vec<HunkCoverage>,
+    pub omitted_sources: Option<usize>,
+    pub omitted_sources_is_lower_bound: bool,
+    pub optional_rows_inspected: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -31,11 +34,14 @@ pub struct ReviewResult {
     pub hunks: Vec<ChangeCoverage>,
     pub patch_sources: Vec<PatchEvidence>,
     pub index_evidence: IndexEvidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) refreshed: Option<crate::console::freshness::Refreshed>,
     pub sources: Vec<ReviewSource>,
     pub used_bytes: usize,
     pub used_tokens: Option<usize>,
     pub budget: usize,
     pub budget_unit: &'static str,
+    pub tokenizer: Option<String>,
 }
 
 /// Local tokenizer accounting needs tokenizer.json and no embedding weights.
@@ -43,11 +49,16 @@ pub(crate) fn tokenizer(name: &str, directory: Option<&Path>) -> Result<tokenize
     let directory = directory
         .map(PathBuf::from)
         .map(Ok)
-        .unwrap_or_else(|| crate::search_model_dir(name))?;
+        .unwrap_or_else(|| crate::search_model::embedding_model_dir(name))?;
     let path = directory.join("tokenizer.json");
     let bytes = fs::read(&path).with_context(|| format!(
         "--budget requires the local tokenizer at {}. Run semlar model install --model {name} or set SEMLAR_MODEL_DIR", path.display()
     ))?;
+    let bytes = if name == crate::MODEL {
+        crate::base_tokenizer_bytes(&bytes)?
+    } else {
+        bytes
+    };
     let mut tokenizer = tokenizers::Tokenizer::from_bytes(bytes)
         .map_err(|error| anyhow::anyhow!("loading {}: {error}", path.display()))?;
     tokenizer
@@ -65,7 +76,7 @@ pub async fn review(
     model_name: &str,
     tokenizer: Option<&tokenizers::Tokenizer>,
 ) -> laravel::Result<ReviewResult> {
-    review_with_question(patch, root, None, budget, model_name, tokenizer).await
+    review_with_question(patch, root, None, budget, model_name, tokenizer, None).await
 }
 
 pub(crate) async fn review_with_question(
@@ -75,19 +86,29 @@ pub(crate) async fn review_with_question(
     budget: usize,
     model_name: &str,
     tokenizer: Option<&tokenizers::Tokenizer>,
+    refresh: Option<&crate::services::Encoder>,
 ) -> laravel::Result<ReviewResult> {
-    let count = |text: &str| -> Result<usize> {
-        match tokenizer {
-            Some(tokenizer) => tokenizer
-                .encode(text, false)
-                .map(|encoding| encoding.len())
-                .map_err(|error| anyhow::anyhow!("counting review tokens: {error}")),
-            None => Ok(text.len()),
-        }
+    let accounting = tokenizer
+        .map(|tokenizer| model2vec_rs::ReviewTokenizer::new(tokenizer, model_name == crate::MODEL))
+        .transpose()?;
+    let count = |text: &str| match &accounting {
+        Some(tokenizer) => tokenizer.tokens(text),
+        None => Ok(text.len()),
+    };
+    let independent = |text: &str| {
+        accounting
+            .as_ref()
+            .is_none_or(|tokenizer| tokenizer.independent_section(text))
+    };
+    let counter = workflow::Counter {
+        count: &count,
+        independent: &independent,
+        bytes: tokenizer.is_none(),
+        independent_context: std::sync::atomic::AtomicBool::new(true),
     };
     let parsed = workflow::parse(patch)?;
     validate_patch(patch, &parsed)?;
-    let mut rendered = workflow::render_patch(patch, &parsed, question, budget, &count)?;
+    let mut rendered = workflow::render_patch(patch, &parsed, question, budget, &counter)?;
     let patch_handles = rendered.handles_by_hunk(parsed.len());
     let hunks: Vec<_> = parsed
         .iter()
@@ -113,15 +134,19 @@ pub(crate) async fn review_with_question(
         "partial"
     };
     let mut sources = Vec::new();
+    let mut refreshed = None;
     let mut index_evidence = IndexEvidence {
         status: "unmatched".into(),
         reason: Some("no changes to enrich".into()),
         hunks: Vec::new(),
+        omitted_sources: None,
+        omitted_sources_is_lower_bound: false,
+        optional_rows_inspected: 0,
     };
     if !parsed.is_empty() {
         let selected = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            selected_root(model_name, root),
+            selected_root(model_name, root, refresh.is_some()),
         )
         .await
         .unwrap_or_else(|_| {
@@ -130,27 +155,45 @@ pub(crate) async fn review_with_question(
         index_evidence = match selected {
             Ok(Ok(root)) => {
                 let patch_bytes = rendered.context.len();
-                match workflow::enrich(
-                    &parsed,
-                    &mut rendered,
-                    Some(&root),
-                    budget,
-                    model_name,
-                    if tokenizer.is_some() { "token" } else { "byte" },
-                    &count,
-                )
-                .await
-                {
+                let indexed = async {
+                    if let Some(encoder) = refresh {
+                        refreshed =
+                            Some(crate::console::freshness::refresh(encoder, root.to_str()).await?);
+                    }
+                    workflow::enrich(
+                        &parsed,
+                        &mut rendered,
+                        Some(&root),
+                        budget,
+                        model_name,
+                        if tokenizer.is_some() { "token" } else { "byte" },
+                        &counter,
+                    )
+                    .await
+                }
+                .await;
+                match indexed {
                     Ok(indexed) => {
                         sources = indexed.sources;
-                        indexed_coverage(indexed.hunks)
+                        let mut coverage = indexed_coverage(indexed.hunks);
+                        coverage.omitted_sources = Some(indexed.omitted_sources);
+                        coverage.optional_rows_inspected = indexed.optional_rows_inspected;
+                        coverage.omitted_sources_is_lower_bound =
+                            indexed.omitted_sources_is_lower_bound;
+                        coverage
                     }
                     Err(error) => {
+                        if refresh.is_some() {
+                            return Err(error);
+                        }
                         rendered.context.truncate(patch_bytes);
                         IndexEvidence {
                             status: "failed".into(),
                             reason: Some(format!("indexed enrichment failed: {error}")),
                             hunks: Vec::new(),
+                            omitted_sources: None,
+                            omitted_sources_is_lower_bound: false,
+                            optional_rows_inspected: 0,
                         }
                     }
                 }
@@ -159,13 +202,37 @@ pub(crate) async fn review_with_question(
                 status: status.into(),
                 reason: Some(reason),
                 hunks: Vec::new(),
+                omitted_sources: None,
+                omitted_sources_is_lower_bound: false,
+                optional_rows_inspected: 0,
             },
             Err(error) => IndexEvidence {
-                status: "unavailable".into(),
+                status: if refresh.is_some() {
+                    "failed"
+                } else {
+                    "unavailable"
+                }
+                .into(),
                 reason: Some(format!("index database unavailable: {error}")),
                 hunks: Vec::new(),
+                omitted_sources: None,
+                omitted_sources_is_lower_bound: false,
+                optional_rows_inspected: 0,
             },
         };
+    }
+    if refresh.is_some() {
+        crate::require!(
+            index_evidence.status != "failed"
+                && index_evidence.status != "unavailable"
+                && index_evidence.status != "unregistered"
+                && index_evidence.status != "ambiguous",
+            "explicit refresh failed: {}",
+            index_evidence
+                .reason
+                .as_deref()
+                .unwrap_or("index unavailable")
+        );
     }
     Ok(ReviewResult {
         used_bytes: rendered.context.len(),
@@ -175,8 +242,10 @@ pub(crate) async fn review_with_question(
         hunks,
         patch_sources: rendered.sources,
         index_evidence,
+        refreshed,
         sources,
         budget,
+        tokenizer: tokenizer.map(|_| format!("{model_name}/wordpiece")),
         budget_unit: if tokenizer.is_some() {
             "tokens"
         } else {
@@ -188,6 +257,7 @@ pub(crate) async fn review_with_question(
 async fn selected_root(
     model: &str,
     requested: Option<&Path>,
+    refresh: bool,
 ) -> laravel::Result<Result<PathBuf, (&'static str, String)>> {
     let mut tx = evidence::snapshot().await?;
     let rows = tx
@@ -221,6 +291,10 @@ async fn selected_root(
         });
     }
     let cwd = std::env::current_dir()?.canonicalize()?;
+    if refresh {
+        return Ok(roots.into_iter().filter(|root| cwd.starts_with(root)).max_by_key(|root| root.components().count())
+            .ok_or_else(|| ("unregistered", "refresh requires a registered root; run semlar index . first or pass --root PATH".to_owned())));
+    }
     let checkout = cwd.ancestors().find(|path| path.join(".git").exists());
     let matching: Vec<_> = roots
         .into_iter()
@@ -273,6 +347,9 @@ fn indexed_coverage(mut hunks: Vec<HunkCoverage>) -> IndexEvidence {
         status: status.into(),
         reason: None,
         hunks,
+        omitted_sources: None,
+        omitted_sources_is_lower_bound: false,
+        optional_rows_inspected: 0,
     }
 }
 

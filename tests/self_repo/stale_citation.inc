@@ -93,7 +93,7 @@ fn investigate_an_edited_citation() -> Result<()> {
         ("database passage read", "p.text,f.hash FROM"),
         (
             "working-file hash check",
-            "blake3::hash(&bytes).to_hex().as_str() == file_hash",
+            "store::source_files::verified_text(Path::new(&root)",
         ),
     ] {
         let line = source_line(&root, "src/evidence.rs", anchor)?;

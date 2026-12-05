@@ -1,0 +1,14 @@
+services:
+  semlar:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - models:/data
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  models:
