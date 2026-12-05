@@ -20,43 +20,43 @@ In Semlar’s own checkout, use `semlar find ordered_batch` to see where embeddi
 
 ## Install Semlar on Apple Silicon macOS
 
-Download the [v0.5.0 archive](https://github.com/dotcommander/semlar/releases/download/v0.5.0/semlar-0.5.0-macos-aarch64.tar.gz) and its [SHA-256 checksum](https://github.com/dotcommander/semlar/releases/download/v0.5.0/SHA256SUMS). These commands verify the download and install the executable:
+Download the [v0.6.0 archive](https://github.com/dotcommander/semlar/releases/download/v0.6.0/semlar-0.6.0-macos-aarch64.tar.gz) and its [SHA-256 checksum](https://github.com/dotcommander/semlar/releases/download/v0.6.0/SHA256SUMS). These commands verify the download and install the executable:
 
 ```sh
 (
   set -e
   cd "$(mktemp -d)"
-  release=https://github.com/dotcommander/semlar/releases/download/v0.5.0
-  curl -fLO "$release/semlar-0.5.0-macos-aarch64.tar.gz"
+  release=https://github.com/dotcommander/semlar/releases/download/v0.6.0
+  curl -fLO "$release/semlar-0.6.0-macos-aarch64.tar.gz"
   curl -fLO "$release/SHA256SUMS"
   shasum -a 256 -c SHA256SUMS
-  tar -xzf semlar-0.5.0-macos-aarch64.tar.gz
+  tar -xzf semlar-0.6.0-macos-aarch64.tar.gz
   mkdir -p "$HOME/.local/bin"
-  install -m 755 semlar-0.5.0-macos-aarch64/semlar "$HOME/.local/bin/semlar"
+  install -m 755 semlar-0.6.0-macos-aarch64/semlar "$HOME/.local/bin/semlar"
 )
 export PATH="$HOME/.local/bin:$PATH"
 semlar --version
 ```
 
-The archive prints `Semlar 0.5.0` and supports question-only `find`. Install ripgrep (`brew install ripgrep`) if your checkout lacks the `rg` command. Build from the current source for interactive checkout selection and the first-run server prompt.
+Run `brew install ripgrep` if you need the `rg` command for local search.
 
 ## Get embeddings for your app
 
-With a build from the current source, start the server and accept the model installation prompt if it appears. The embedding endpoint works without PostgreSQL or a repo index.
+Start the server. If prompted, accept the model installation. Embeddings work without PostgreSQL or a repo index.
 
 ```sh
-semlar serve --host 127.0.0.1 --port 8787
+semlar serve
 ```
 
-From another terminal, embed two texts in one request.
+Copy the printed request into another terminal. With the default port, it looks like this.
 
 ```sh
-curl -fsS http://127.0.0.1:8787/api/embed \
+curl -fsS http://127.0.0.1:8000/api/embed \
   -H 'Content-Type: application/json' \
   -d '{"texts":["retry a failed job","resume an interrupted task"]}'
 ```
 
-The default model returns one 512-dimensional vector per text in input order. Use the vectors to find similar notes, group related stories, or rank search results in your own app.
+Expected result: **2 vectors × 512 dimensions** in the JSON `embeddings` array, in input order. To choose a different port, run `semlar serve --port 8787` and use the URL it prints.
 
 Send up to 256 texts per request. In the local HTTP benchmark, the warm default model returned packed float32 vectors in **0.20 ms for one text** and **2.91 ms for 256 texts** (medians). [Batch benchmark and methodology](BENCHMARK.md#batch-embedding-throughput) · [Request packed vectors](docs/http.md#read-packed-float32-vectors)
 
