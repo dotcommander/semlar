@@ -817,9 +817,9 @@ fn chunk_readme_round_trips_source_with_postgres_offline() -> Result<()> {
     let embeddings = chunks
         .iter()
         .find(|chunk| {
-            chunk["text"].as_str().is_some_and(|text| {
-                text.contains("You get one vector per note, ready to compare.")
-            })
+            chunk["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("You get one vector per note, ready to compare."))
         })
         .context("embeddings quickstart passage")?;
     assert_eq!(embeddings["symbol"], "Get embeddings for your app");

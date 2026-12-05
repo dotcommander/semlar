@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build or validate a native macOS or Linux Semlar release archive."""
+"""Build or validate a Semlar release archive on the host or in Docker."""
 import argparse
 import json
 import os
@@ -16,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ("macos-aarch64", "linux-x86_64", "linux-aarch64")
+DOCKER_PLATFORMS = {"linux-x86_64": "linux/amd64", "linux-aarch64": "linux/arm64"}
 NOTICES = (
     "LICENSE",
     "THIRD_PARTY.md",
@@ -124,14 +125,32 @@ def validate(archive, name, paths, target):
             raise ValueError("archive trailer: expected zero end markers and padding")
 
 
+def package_in_docker(archive, name, paths, target):
+    with tempfile.TemporaryDirectory(prefix="semlar-package-", dir=archive.parent) as staging:
+        subprocess.run(
+            ["docker", "buildx", "build", "--platform", DOCKER_PLATFORMS[target],
+             "--file", str(ROOT / "deploy/docker/Dockerfile"), "--target", "package",
+             "--output", "type=local,dest=.", str(ROOT)],
+            cwd=staging, check=True,
+        )
+        staged_archive = Path(staging) / archive.name
+        if set(Path(staging).iterdir()) != {staged_archive} or not staged_archive.is_file():
+            raise ValueError(f"Docker export must contain exactly {archive.name}")
+        validate(staged_archive, name, paths, target)
+        os.link(staged_archive, archive)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     command = parser.add_mutually_exclusive_group()
     command.add_argument("--output-dir", type=Path, help="destination (default: target/packages)")
     command.add_argument("--validate", type=Path, metavar="ARCHIVE", help="check a finished release")
+    parser.add_argument("--docker", action="store_true", help="build in Debian 12 using Docker Buildx")
     parser.add_argument("--target", choices=TARGETS,
-                        help="archive platform (default: native host; builds must run on that platform)")
+                        help="archive platform (default: native host; required with --docker)")
     args = parser.parse_args()
+    if args.docker and (args.validate or args.target not in DOCKER_PLATFORMS):
+        parser.error("--docker requires --target linux-x86_64 or linux-aarch64 and builds an archive")
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT,
     ))
@@ -150,7 +169,7 @@ def main():
         print(f"Validated {args.validate.name}")
         return
     target = args.target or native_target()
-    if target is None or target != native_target():
+    if not args.docker and (target is None or target != native_target()):
         parser.error("Build on the matching Apple Silicon macOS or Linux x86_64/aarch64 host.")
 
     package = next(package for package in metadata["packages"]
@@ -159,8 +178,12 @@ def main():
     output_dir = (args.output_dir or Path(metadata["target_directory"]) / "packages").resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     archive = output_dir / f"{name}.tar.gz"
-    if archive.exists():
+    if os.path.lexists(archive):
         parser.error(f"Archive already exists: {archive}")
+    if args.docker:
+        package_in_docker(archive, name, paths, target)
+        print(archive)
+        return
 
     build = subprocess.run(
         ["cargo", "build", "--release", "--locked", "--bin", "semlar",

@@ -1,49 +1,30 @@
 # Set up Semlar
 
-## Install a release archive
+## Install with Homebrew
 
-On Linux x86_64 or arm64, or for a manual Apple Silicon install, run this block. It selects the archive for your machine and verifies its entry in the release's shared checksum file. The Linux build baseline is Debian 12 (glibc 2.36).
+On Apple Silicon macOS, Homebrew builds Semlar from source:
 
 ```sh
-(
-  set -e
-  case "$(uname -s)-$(uname -m)" in
-    Darwin-arm64)  target=macos-aarch64 ;;
-    Linux-x86_64)  target=linux-x86_64 ;;
-    Linux-aarch64) target=linux-aarch64 ;;
-    *) echo "Unsupported platform" >&2; exit 1 ;;
-  esac
-  cd "$(mktemp -d)"
-  release=https://github.com/dotcommander/semlar/releases/download/v0.10.0
-  name=semlar-0.10.0-$target
-  curl -fLO "$release/$name.tar.gz"
-  curl -fLO "$release/SHA256SUMS"
-  awk -v file="$name.tar.gz" '$2 == file {print; n++} END {exit n != 1}' SHA256SUMS > selected.sha256
-  if [ "$target" = macos-aarch64 ]; then
-    shasum -a 256 -c selected.sha256
-  else
-    sha256sum -c selected.sha256
-  fi
-  tar -xzf "$name.tar.gz"
-  mkdir -p "$HOME/.local/bin"
-  install -m 755 "$name/semlar" "$HOME/.local/bin/semlar"
-)
-export PATH="$HOME/.local/bin:$PATH"
+brew install dotcommander/tap/semlar
 semlar --version
 ```
-
-For future shells, add the `export PATH` line to `~/.zshrc` for zsh or `~/.bashrc` for Bash.
 
 ## Build from source
 
 From the Semlar checkout, build with Rust 1.99 or later, Cargo, and a C/C++ toolchain.
 
 ```sh
-cargo install --locked --path . --bin semlar --bin semlar-review
+cargo install --locked --path . --bin semlar
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 ```
 
-On a supported macOS or Linux platform, `scripts/package-release` builds the native binary archive in `target/packages/`.
+The optional standalone review helper has a separate source install.
+
+```sh
+cargo install --locked --path . --bin semlar-review
+```
+
+The main `semlar` binary also includes `semlar review-context` and `semlar get --patch`. [Review commands](commands.md)
 
 ## Prepare the model
 
@@ -57,23 +38,23 @@ The installer verifies the files against pinned checksums and prints the install
 
 For a custom installation location, pass a dedicated model directory with `--directory`. Repairs replace the complete directory atomically. If an existing directory contains unrelated files, the installer asks you to choose a dedicated destination.
 
-## Start the embedding server on a different port
+## Start the embedding server
 
-Run the following in your first terminal. Bare `semlar` shows the task guide. Use `semlar config set server_host 127.0.0.1` and `semlar config set server_port 9000` to configure its defaults, or override them for one invocation with `--host` and `--port`. Exported `SEMLAR_SERVER_HOST` and `SEMLAR_SERVER_PORT`, followed by legacy `SERVER_HOST` and `SERVER_PORT`, also configure these settings.
+Direct `semlar serve` defaults to `127.0.0.1:8000`. Run the following in your first terminal. To change the defaults, set `server_host` or `server_port` with `semlar config set`. Use `--host` and `--port` for a single invocation. The server also reads `SEMLAR_SERVER_HOST` and `SEMLAR_SERVER_PORT`, followed by the legacy `SERVER_HOST` and `SERVER_PORT` variables.
 
 ```sh
-semlar serve --preload --port 9000
+semlar serve --preload
 ```
 
 In a second terminal, check that the server answers on the same port.
 
 ```sh
-curl -fsS http://127.0.0.1:9000/ready
+curl -fsS http://127.0.0.1:8000/ready
 ```
 
 `GET /health` checks liveness and reports the default encoder load state. `GET /ready` loads the default model and returns 503 if its assets need repair. `--preload` loads before accepting traffic and exits nonzero if loading fails.
 
-Send embedding requests to `http://127.0.0.1:9000/api/embed`. [Example request body](http.md#use-embeddings-in-an-app)
+Send embedding requests to `http://127.0.0.1:8000/api/embed`. [Example request body](http.md#use-embeddings-in-an-app)
 
 ## Use the retrieval model for app embeddings
 
@@ -81,7 +62,7 @@ To match English queries to documents, install the retrieval-tuned model. On a s
 
 ```sh
 semlar model install --model potion-retrieval-32M
-SEMLAR_MODEL=potion-retrieval-32M semlar serve --port 9000
+SEMLAR_MODEL=potion-retrieval-32M semlar serve
 ```
 
 `GET /health` identifies the selected model. `POST /api/embed` returns 512-dimensional vectors as JSON or packed float32. Embed documents and queries with the same model. If you switch from the base model, regenerate stored vectors even though their dimensions match. Repo indexing and search use the base or code model. [Compare latency and retrieval quality](../BENCHMARK.md#fast-embeddings-for-local-apps)
@@ -97,7 +78,7 @@ Registration validates the assets and records their dimensions, token limit and 
 
 ## Run as a service
 
-Follow the [launchd, systemd or Docker instructions](services.md) for startup, readiness, persistent model storage, logs and shutdown.
+The launchd, systemd, and Docker templates configure port `8787`. Follow the service instructions for startup, readiness, persistent model storage, logs, and shutdown. [Managed services](services.md)
 
 ## Create the database
 

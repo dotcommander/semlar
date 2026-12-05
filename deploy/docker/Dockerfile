@@ -1,16 +1,32 @@
 ARG RUST_VERSION=1.100.1
-FROM rust:${RUST_VERSION}-bookworm AS build
-WORKDIR /src
+FROM rust:${RUST_VERSION}-bookworm AS source
+WORKDIR /src/semlar
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY benches ./benches
 COPY vendor ./vendor
 COPY database ./database
 COPY scripts ./scripts
 COPY src ./src
-RUN RUSTC_WRAPPER=/src/scripts/release-rustc \
-    RUSTFLAGS="--remap-path-scope=all --remap-path-prefix=/src=/src/semlar --remap-path-prefix=/usr/local/cargo=/cargo" \
-    CFLAGS="-ffile-prefix-map=/src=/src/semlar -ffile-prefix-map=/usr/local/cargo=/cargo" \
-    CXXFLAGS="-ffile-prefix-map=/src=/src/semlar -ffile-prefix-map=/usr/local/cargo=/cargo" \
+
+FROM source AS package-build
+ARG TARGETARCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY LICENSE THIRD_PARTY.md ./
+ENV CARGO_TARGET_DIR=/build
+RUN --mount=type=cache,id=semlar-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=semlar-build-${TARGETARCH},target=/build,sharing=locked \
+    scripts/package-release --output-dir /packages
+
+FROM scratch AS package
+COPY --from=package-build /packages/ /
+
+FROM source AS build
+RUN RUSTC_WRAPPER=/src/semlar/scripts/release-rustc \
+    RUSTFLAGS="--remap-path-scope=all --remap-path-prefix=/usr/local/cargo=/cargo" \
+    CFLAGS="-ffile-prefix-map=/usr/local/cargo=/cargo" \
+    CXXFLAGS="-ffile-prefix-map=/usr/local/cargo=/cargo" \
     cargo build --release --locked --bin semlar
 
 FROM debian:bookworm-slim
@@ -21,7 +37,7 @@ RUN apt-get update \
     && useradd --uid 10001 --gid 10001 --create-home semlar \
     && mkdir -p /data \
     && chown 10001:10001 /data
-COPY --from=build /src/target/release/semlar /usr/local/bin/semlar
+COPY --from=build /src/semlar/target/release/semlar /usr/local/bin/semlar
 ENV HOME=/home/semlar \
     XDG_DATA_HOME=/data \
     SEMLAR_MODEL=potion-base-32M \

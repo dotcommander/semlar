@@ -563,7 +563,8 @@ pub(super) async fn enrich(
                     ],
                 )
             };
-            let mut matches = evidence::RowBatches::open(&mut tx, model_name, sql, &bindings).await?;
+            let mut matches =
+                evidence::RowBatches::open(&mut tx, model_name, sql, &bindings).await?;
             let caller_reason: Arc<str> = format!(
                 "direct call-name evidence for {symbol} (syntactic; not resolved call graph)"
             )

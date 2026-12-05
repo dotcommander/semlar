@@ -240,10 +240,17 @@ impl<'a> SourceQuery<'a> {
         } else if callers {
             Intent::Callers
         } else if [
-            "documentation", "readme", "note", "plan", "roadmap", "usage", "example", "tutorial",
+            "documentation",
+            "readme",
+            "note",
+            "plan",
+            "roadmap",
+            "usage",
+            "example",
+            "tutorial",
         ]
-            .iter()
-            .any(|term| terms.contains(*term))
+        .iter()
+        .any(|term| terms.contains(*term))
             || ["how do i use ", "how to use ", "how can i use "]
                 .iter()
                 .any(|phrase| lowercase.contains(phrase))

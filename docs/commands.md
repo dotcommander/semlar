@@ -222,16 +222,6 @@ Use `--mode lexical` for query-word coverage, `--mode semantic` for embedding si
 
 Run `scripts/dogfood` from this checkout to exercise the CLI on Semlar's own source. It starts with exact lookup and works up to a multi-file patch review. Each stage creates a disposable PostgreSQL database and uses the pinned base model. The local PostgreSQL role needs permission to create databases.
 
-To run the integration checks locally, prepare all three models and a PostgreSQL server with pgvector. The administrative role must be able to create and remove fixture databases and enable the vector extension. Each integration fixture owns a disposable database. Set `SEMLAR_TEST_ADMIN_URL` to your administrative connection; its default is `postgres:///postgres`.
-
-```sh
-semlar model install --model potion-base-32M
-semlar model install --model potion-code-16M-v2
-semlar model install --model potion-retrieval-32M
-export SEMLAR_TEST_ADMIN_URL="postgres:///postgres"
-cargo test --locked -- --include-ignored --skip generated_go_ids
-```
-
-This command runs the frozen Go tokenizer fixtures and every PostgreSQL integration test. The single exclusion, `generated_go_ids`, needs an external Go tokenizer oracle executable configured through `SEM_TOKEN_ORACLE`. To run it separately, set `SEM_TOKEN_ORACLE` to that executable and run `cargo test --locked generated_go_ids -- --include-ignored`. The oracle receives the tokenizer JSON path as its argument, reads one JSON string per input line, and returns one JSON array of token IDs per output line.
+Follow the contributor guide to install the pinned models, configure fixture databases, and run the separate freshness and Go tokenizer oracle tests. [Contributor test setup](../CONTRIBUTING.md)
 
 </details>
