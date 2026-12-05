@@ -16,6 +16,22 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub(super) use question::Query as LocalQuestion;
+
+pub(super) fn find_question(
+    query: &str,
+    parsed: &LocalQuestion,
+) -> Result<Option<super::ask::Answer>> {
+    Ok(
+        find::top_match(None, query, Some(parsed))?.map(|hit| super::ask::Answer {
+            path: hit.path,
+            start_line: hit.start_line,
+            end_line: hit.end_line,
+            text: hit.text,
+        }),
+    )
+}
+
 const INPUT_BYTES: u64 = 8 << 20;
 const SOURCE_BYTES: u64 = 64 << 20;
 const FILE_BYTES: u64 = 8 << 20;
@@ -349,23 +365,18 @@ fn load_blocks(root: &Path, mut supplied: Supplied, function_context: bool) -> R
     Ok(blocks)
 }
 
-async fn rank(
+fn rank(
     blocks: &mut [Block],
     query: &str,
     mode: Ranking,
     explain: bool,
-    encoder: &Encoder,
-) -> laravel::Result<()> {
+    model: Option<&crate::SearchModel>,
+) -> Result<()> {
     if blocks.is_empty() {
         return Ok(());
     }
     let query_words = store::identifier_words(query);
     let words: HashSet<_> = query_words.split_whitespace().collect();
-    let model = if mode == Ranking::Lexical {
-        None
-    } else {
-        Some(encoder.load().await?)
-    };
     let query_vector = model.as_ref().map(|model| model.embed(query)).transpose()?;
     let context_query = (mode != Ranking::Semantic && blocks[0].matched_lines.is_some())
         .then(|| lexical::Query::new(&query_words));
@@ -442,7 +453,12 @@ pub(super) async fn run(
         )?
     }
     let mut hits = load_blocks(&root, events.supplied, function_context)?;
-    rank(&mut hits, query, args.mode, explain, encoder).await?;
+    let model = if hits.is_empty() || args.mode == Ranking::Lexical {
+        None
+    } else {
+        Some(encoder.load().await?)
+    };
+    rank(&mut hits, query, args.mode, explain, model.as_deref())?;
     hits.truncate(args.limit);
     if args.json {
         emit_json(&serde_json::json!({"source": "worktree", "root": root, "hits": hits}))?;

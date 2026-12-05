@@ -1,7 +1,7 @@
 use std::{
     fs,
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -40,7 +40,7 @@ impl Serve {
     }
 }
 
-fn prepare_server_model(encoder: &crate::services::Encoder, interaction: bool) -> Result<()> {
+fn report_missing_assets(encoder: &crate::services::Encoder) -> Result<bool> {
     let directory = match encoder.directory() {
         Some(directory) => directory.to_owned(),
         None => crate::search_model_dir(encoder.name())?,
@@ -50,7 +50,7 @@ fn prepare_server_model(encoder: &crate::services::Encoder, interaction: bool) -
         .filter(|file| !directory.join(file).is_file())
         .collect();
     if missing.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     eprintln!(
         "Model {} is missing {} in {}.",
@@ -58,23 +58,60 @@ fn prepare_server_model(encoder: &crate::services::Encoder, interaction: bool) -
         missing.join(", "),
         directory.display()
     );
+    Ok(true)
+}
+
+fn prepare_server_model(encoder: &crate::services::Encoder, interaction: bool) -> Result<()> {
+    if !report_missing_assets(encoder)? {
+        return Ok(());
+    }
     if encoder.directory().is_some() {
         eprintln!("Correct SEMLAR_MODEL_DIR or unset it to use the standard installation.");
-    } else if interaction && io::stdin().is_terminal() && io::stdout().is_terminal() {
-        eprintln!("Installing {} may download model files.", encoder.name());
-        eprint!("Install now? [y/N] ");
-        io::stderr().flush()?;
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            return install(ModelKind::parse(encoder.name())?, None);
-        }
+    } else if confirm("Install now?", interaction)? {
+        return install(ModelKind::parse(encoder.name())?, None, None);
     }
     eprintln!(
         "Install with: semlar model install --model {}",
         encoder.name()
     );
     Ok(())
+}
+
+pub(super) fn confirm(prompt: &str, interaction: bool) -> Result<bool> {
+    if !interaction || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Ok(false);
+    }
+    eprint!("{prompt} [y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+pub(super) fn prepare_index_model(
+    encoder: &crate::services::Encoder,
+    interaction: bool,
+) -> Result<()> {
+    if !report_missing_assets(encoder)? {
+        return Ok(());
+    }
+    let directory = encoder.directory();
+    let mut manual = format!("semlar model install --model {}", encoder.name());
+    if let Some(path) = directory {
+        manual.push_str(&format!(
+            " --directory '{}'",
+            path.display().to_string().replace('\'', "'\\''")
+        ));
+    }
+    ensure!(
+        confirm("Install now?", interaction)?,
+        "Install with `{manual}`, then rerun `semlar index .`."
+    );
+    install(ModelKind::parse(encoder.name())?, None, directory)
+        .with_context(|| format!("Model installation failed. Retry with `{manual}`"))
 }
 
 /// Manage local embedding models.
@@ -95,19 +132,30 @@ enum Action {
         /// Look here for verified assets before downloading.
         #[arg(long, value_name = "DIR")]
         source: Option<PathBuf>,
+        /// Install into this directory instead of the standard model location.
+        #[arg(long, value_name = "DIR")]
+        directory: Option<PathBuf>,
     },
 }
 
 #[command]
 impl Model {
     async fn handle(self) -> laravel::Result<()> {
-        let Action::Install { model, source } = self.action;
-        install(ModelKind::parse(&model)?, source)?;
+        let Action::Install {
+            model,
+            source,
+            directory,
+        } = self.action;
+        install(
+            ModelKind::parse(&model)?,
+            source.as_deref(),
+            directory.as_deref(),
+        )?;
         Ok(())
     }
 }
 
-fn install(model: ModelKind, source: Option<PathBuf>) -> Result<()> {
+fn install(model: ModelKind, source: Option<&Path>, directory: Option<&Path>) -> Result<()> {
     let bundle = tempfile::tempdir()?;
     let script = bundle.path().join("setup-model");
     fs::write(&script, include_bytes!("../../scripts/setup-model"))?;
@@ -126,6 +174,9 @@ fn install(model: ModelKind, source: Option<PathBuf>) -> Result<()> {
     python.arg(script).args(["--model", model.name()]);
     if let Some(dir) = source {
         python.arg("--source").arg(dir);
+    }
+    if let Some(dir) = directory {
+        python.arg("--directory").arg(dir);
     }
     let status = python
         .status()

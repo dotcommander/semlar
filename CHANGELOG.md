@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.7.0
+
+- Ask one question before or after indexing with `semlar ask 'When do retries stop?'`. Open the reported path and line range from the directory where you ran the command.
+- Run `semlar index .` to apply pending database migrations and install missing model assets interactively. Unattended runs print the manual setup command when a prerequisite is missing.
+
 ## 0.6.0
 
 - Interactive indexed searches select the nearest registered checkout. Use `--all-roots` for global results.

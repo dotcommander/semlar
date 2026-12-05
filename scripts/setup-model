@@ -31,6 +31,7 @@ def main():
     home = Path.home()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, help="also look for pinned assets in this directory")
+    parser.add_argument("--directory", type=Path, help="install into this directory")
     parser.add_argument("--model", choices=MODELS, default=MODEL)
     args = parser.parse_args()
     model = args.model
@@ -42,7 +43,7 @@ def main():
         digests[name] = digest
     if set(digests) != {"config.json", "tokenizer.json", "model.safetensors"}:
         raise SystemExit(f"Unexpected model assets in {manifest}")
-    dest = location("XDG_DATA_HOME", home / ".local/share") / "sem-rs/models" / model
+    dest = args.directory or location("XDG_DATA_HOME", home / ".local/share") / "sem-rs/models" / model
     hf = location("HF_HOME", location("XDG_CACHE_HOME", home / ".cache") / "huggingface")
     hub = location("HF_HUB_CACHE", hf / "hub") / ("models--minishlab--" + model)
     sources = [p for p in [args.source, hub / "snapshots" / revision,

@@ -23,28 +23,28 @@ Search code and documents, follow citations, or serve local embeddings.
 
 Usage: semlar [COMMAND] [OPTIONS]
 
-{heading}Try it in your repo{heading:#}
-  semlar find --ask 'When do retries stop?'
+{heading}Ask a question in your checkout{heading:#}
+  semlar ask 'When do retries stop?'
 
-  Requires ripgrep (rg). Add a regex to narrow the candidates:
-  semlar find 'retry|backoff' --ask 'When do retries stop?'
+  Open the path and line range on the first line of the result.
+  Local search uses ripgrep (rg). Once you index the checkout, ask uses its index.
 
-{heading}Try it in the Semlar checkout{heading:#}
-  semlar find ordered_batch
+{heading}Index this checkout{heading:#}
+  semlar index .
+  With PostgreSQL and pgvector available, follow the setup prompts.
+  Then run the same question again.
+
+{heading}Search with a regex{heading:#}
+  semlar find 'retry|backoff'
 
 {heading}Get embeddings for an app{heading:#}
-  Run semlar serve --port 9000 and follow the model install prompt.
-  Copy the printed /api/embed request into a second terminal.
+  semlar serve
+  Copy the printed two-text request into a second terminal.
 
-{heading}Search a whole project{heading:#}
-  Install the model and migrate a PostgreSQL database with pgvector.
-  Run semlar index ., then semlar search 'your question' in this checkout.
-  Open a result with semlar get HANDLE.
-
-{note}The README has examples for all three tasks.{note:#}
+{note}The README includes installation and database setup.{note:#}
 
 {heading}Explore further{heading:#}
-  semlar search --help           Ranking modes, Rust functions and batch queries
+  semlar search --help           Indexed ranking, filters and batch queries
   semlar help COMMAND            Arguments and options for one command
   semlar list                    All commands, including administration
   semlar --version               Semlar package version"

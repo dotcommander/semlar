@@ -59,6 +59,8 @@ pub use laravel_database::db::{
 /// A struct whose fields are columns of a model's table, re-exported here beside its derive.
 #[doc(inline)]
 pub use laravel_database::model::Embed;
+#[doc(inline)]
+pub use laravel_database::db::migrations::Migrator;
 
 /// Compile a directory of migrations into the binary, returning [`Migrations`].
 ///

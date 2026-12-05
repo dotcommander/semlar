@@ -31,7 +31,7 @@ const TERMINATION: &[&str] = &[
     "termination",
 ];
 
-pub(super) struct Query {
+pub(in crate::console) struct Query {
     concepts: Vec<BTreeSet<String>>,
     candidates: BTreeSet<String>,
     stemmer: Stemmer,

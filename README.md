@@ -4,35 +4,37 @@
 
 ## Try code search
 
-From a checkout with ripgrep (`rg`) installed, ask a question:
+From the checkout you want to search, run:
 
 ```sh
-semlar find --ask 'When do retries stop?'
+semlar ask 'When do retries stop?'
 ```
 
-The first line gives the path and line range, followed by the source excerpt. This search runs locally without a model or database. To restrict candidates to lines matching a regex, pass it before the question:
+Open the path and line range on the first line. The matching source excerpt follows. Before setup, Semlar searches the current directory with ripgrep (`rg`). Once you index a checkout, the same command searches its index from any directory inside it.
+
+### Search with a regex
 
 ```sh
-semlar find 'retry|backoff' --ask 'When do retries stop?'
+semlar find 'retry|backoff'
 ```
 
-In Semlar’s own checkout, use `semlar find ordered_batch` to see where embedding switches from serial to parallel processing.
+Add `--ask 'When do retries stop?'` to rank the matching excerpts against a question.
 
 ## Install Semlar on Apple Silicon macOS
 
-Download the [v0.6.0 archive](https://github.com/dotcommander/semlar/releases/download/v0.6.0/semlar-0.6.0-macos-aarch64.tar.gz) and its [SHA-256 checksum](https://github.com/dotcommander/semlar/releases/download/v0.6.0/SHA256SUMS). These commands verify the download and install the executable:
+Download the [v0.7.0 archive](https://github.com/dotcommander/semlar/releases/download/v0.7.0/semlar-0.7.0-macos-aarch64.tar.gz) and its [SHA-256 checksum](https://github.com/dotcommander/semlar/releases/download/v0.7.0/SHA256SUMS). These commands verify the download and install the executable:
 
 ```sh
 (
   set -e
   cd "$(mktemp -d)"
-  release=https://github.com/dotcommander/semlar/releases/download/v0.6.0
-  curl -fLO "$release/semlar-0.6.0-macos-aarch64.tar.gz"
+  release=https://github.com/dotcommander/semlar/releases/download/v0.7.0
+  curl -fLO "$release/semlar-0.7.0-macos-aarch64.tar.gz"
   curl -fLO "$release/SHA256SUMS"
   shasum -a 256 -c SHA256SUMS
-  tar -xzf semlar-0.6.0-macos-aarch64.tar.gz
+  tar -xzf semlar-0.7.0-macos-aarch64.tar.gz
   mkdir -p "$HOME/.local/bin"
-  install -m 755 semlar-0.6.0-macos-aarch64/semlar "$HOME/.local/bin/semlar"
+  install -m 755 semlar-0.7.0-macos-aarch64/semlar "$HOME/.local/bin/semlar"
 )
 export PATH="$HOME/.local/bin:$PATH"
 semlar --version
@@ -66,27 +68,30 @@ To split a document before embedding it, send its text to `POST /api/chunk`. Eac
 
 ## Run your first search
 
-In the Semlar checkout, index the repo once. Then ask a question in your own words.
+With PostgreSQL running and pgvector installed on the server, create the database once and select it for your shell:
+
+```sh
+createdb semlar
+export DATABASE_URL="postgresql://localhost/semlar"
+```
+
+From your checkout, run:
 
 ```sh
 semlar index .
-semlar search 'When do we encode texts in parallel?' --kind code --limit 1
+semlar ask 'When do retries stop?'
 ```
 
-```text
-src/search_model.rs:158-172 [code] ordered_batch  sem1-1497-…
-    …
-    if texts.len() < 8 {
-        return texts.iter().map(|text| encode(text)).collect();
-    }
-    texts
-        .par_iter()
-        …
+Accept any prompts to apply pending migrations and install the model. On later runs, `index .` refreshes this checkout. Indexed questions use hybrid ranking across the nearest registered checkout, including when you pipe the output.
+
+### Indexed ranking, filters, and batch output
+
+```sh
+semlar search 'When do retries stop?' --root . --mode hybrid --kind code --limit 5
+semlar search --root . --stdin --json < questions.txt
 ```
 
-**The answer is eight texts.** Smaller batches run serially. You can open the file at that line or pass the full citation handle to `semlar get` to read the function again. Examples below use repo-relative paths and shorten long output with `…`. Handles depend on your index.
-
-New here? [Set up Semlar](#set-up-once), then run the search above.
+Use the explicit root command printed by `index` to search this checkout from elsewhere. [Command guide](docs/commands.md)
 
 ## Search a collection of notes
 
@@ -111,21 +116,14 @@ Scoped search returns the committed index generation, source digest, and byte an
 
 ## Set up once
 
-From the Semlar checkout, install the CLI and download the default model.
+To build from source, run these commands in the Semlar checkout:
 
 ```sh
 cargo install --locked --path . --root "$HOME/.local" --bin semlar --bin semlar-review
 export PATH="$HOME/.local/bin:$PATH"
-./scripts/setup-model
 ```
 
-For embeddings, you can now [start the server](#get-embeddings-for-your-app). For repo search, create a local database for the index. These commands use your PostgreSQL login.
-
-```sh
-createdb semlar
-export DATABASE_URL="postgresql://localhost/semlar"
-semlar migrate --force
-```
+[Start the embedding server](#get-embeddings-for-your-app) or [index a checkout](#run-your-first-search).
 
 ## Pick a task
 

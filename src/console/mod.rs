@@ -1,4 +1,5 @@
 //! Application console workflows registered by Laravel.
+mod ask;
 mod cluster;
 mod impact;
 mod index_setup;
@@ -81,6 +82,8 @@ async fn index(
     #[arg(long)]
     respect_ignores: bool,
     encoder: Inject<Encoder>,
+    migrations: Inject<laravel::db::Migrations>,
+    console: &mut Console,
 ) -> laravel::Result<()> {
     crate::require!(
         !roots.is_empty() || !(notes_only || include_ignored || respect_ignores),
@@ -93,6 +96,10 @@ async fn index(
     } else {
         None
     };
+    encoder.indexed_name()?;
+    let interaction = !json && !console.no_interaction;
+    index_setup::prepare_database(&migrations, interaction).await?;
+    model::prepare_index_model(&encoder, interaction)?;
     let model = encoder.load_indexed().await?;
     let stats = store::refresh_with_admission(&roots, &model, notes_only, ignore_policy).await?;
     if json {

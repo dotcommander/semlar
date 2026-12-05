@@ -1,8 +1,8 @@
 //! Find candidates in the current worktree and print the best lexical excerpt.
-use super::{Events, load_blocks, question, rank, read_events};
-use crate::{Ranking, passages, services::Encoder, store};
+use super::{Block, Events, load_blocks, question, rank, read_events};
+use crate::{Ranking, passages, store};
 use anyhow::{Context, Result, bail};
-use laravel::{console::command, container::Inject};
+use laravel::console::command;
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -18,13 +18,35 @@ async fn find(
     /// Rank matching excerpts against this question.
     #[arg(long, value_name = "QUESTION")]
     ask: Option<String>,
-    encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
     let question = if pattern.is_none() {
         Some(question::Query::new(ask.as_deref().unwrap_or_default())?)
     } else {
         None
     };
+    let query = ask.as_deref().or(pattern.as_deref()).unwrap_or_default();
+    let best = top_match(pattern.as_deref(), query, question.as_ref())?;
+    let mut out = io::stdout().lock();
+    if let Some(hit) = best {
+        writeln!(
+            out,
+            "{}:{}-{}",
+            hit.path.display(),
+            hit.start_line,
+            hit.end_line
+        )?;
+        writeln!(out, "{}", hit.text.trim_end_matches(['\r', '\n']))?;
+    } else {
+        writeln!(out, "No matches.")?;
+    }
+    Ok(())
+}
+
+pub(super) fn top_match(
+    pattern: Option<&str>,
+    query: &str,
+    question: Option<&question::Query>,
+) -> Result<Option<Block>> {
     let root = std::env::current_dir()?.canonicalize()?;
     let mut events = Events::default();
     let mut paths = Vec::new();
@@ -40,34 +62,15 @@ async fn find(
         // Bound argv even in large checkouts. All batches share the JSON input limits.
         path_bytes += path.as_os_str().len() + 1;
         if path_bytes > 12_000 && !paths.is_empty() {
-            grep(
-                &root,
-                pattern.as_deref(),
-                question.as_ref(),
-                &paths,
-                &mut events,
-            )?;
+            grep(&root, pattern, question, &paths, &mut events)?;
             paths.clear();
             path_bytes = path.as_os_str().len() + 1;
         }
         paths.push(path.to_owned());
     }
-    grep(
-        &root,
-        pattern.as_deref(),
-        question.as_ref(),
-        &paths,
-        &mut events,
-    )?;
+    grep(&root, pattern, question, &paths, &mut events)?;
     let mut hits = load_blocks(&root, events.supplied, true)?;
-    rank(
-        &mut hits,
-        ask.as_deref().or(pattern.as_deref()).unwrap_or_default(),
-        Ranking::Lexical,
-        false,
-        &encoder,
-    )
-    .await?;
+    rank(&mut hits, query, Ranking::Lexical, false, None)?;
     if let Some(question) = question {
         // Distinct concepts dominate the existing lexical tie breaker. Repeated
         // mentions of one concept cannot outrank coverage of the whole question.
@@ -84,20 +87,7 @@ async fn find(
         });
     }
 
-    let mut out = io::stdout().lock();
-    if let Some(hit) = hits.first() {
-        writeln!(
-            out,
-            "{}:{}-{}",
-            hit.path.display(),
-            hit.start_line,
-            hit.end_line
-        )?;
-        writeln!(out, "{}", hit.text.trim_end_matches(['\r', '\n']))?;
-    } else {
-        writeln!(out, "No matches.")?;
-    }
-    Ok(())
+    Ok(hits.into_iter().next())
 }
 
 fn grep(
