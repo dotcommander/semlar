@@ -25,7 +25,9 @@ impl ReviewTokenizer {
             {
                 let mut normalizer = normalizer.clone();
                 normalizer.strip_accents = Some(false);
-                tokenizer.with_normalizer(Some(normalizer));
+                tokenizer
+                    .with_normalizer(Some(normalizer))
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
             }
         }
         let wordpiece = fast_wordpiece::FastWordPiece::from_tokenizer(&tokenizer);

@@ -2,6 +2,8 @@
 !Cargo.toml
 !Cargo.lock
 !build.rs
+!LICENSE
+!THIRD_PARTY.md
 !vendor/
 !vendor/**
 !database/

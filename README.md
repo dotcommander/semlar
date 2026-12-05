@@ -53,3 +53,7 @@ You get one vector per note, ready to compare.
 **For code.** If you know the function name, use your editor’s search. If you only know what the code does, ask Semlar. You can give the matching lines to a coding agent.
 
 **For embeddings.** A hosted API runs the model for you. With Semlar, your text stays on your machine and you pay no fee per request. In a test on an M2 Max, Semlar’s default model took 0.18 ms per short passage (warm median, packed output). It found the right passage first for 21 of 24 questions about our docs. BGE Small found it first for 23. [Benchmark details](BENCHMARK.md#fast-embeddings-for-local-apps)
+
+## Contribute
+
+[Contributor test setup](CONTRIBUTING.md) · [Report a security vulnerability](SECURITY.md)

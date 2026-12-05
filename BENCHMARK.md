@@ -35,6 +35,35 @@ The JSON report includes the three questions, ordered hits, line anchors, verifi
 
 The tables below retain the corpora, executable versions and timing protocols used for each experiment.
 
+### Native release profiles
+
+Measured on an Apple M2 Max with macOS 27.2.1 and Homebrew Rust 1.100.1 on December 5, 2026. The first comparison used the locked dependency graph before the dependency refresh. Each candidate used the existing native packager, ten Cargo jobs, a separate empty target directory, and the same warm offline Cargo registry. The rebuild appended the same comment to `src/lib.rs` in every candidate. Times are Cargo wall times from `--timings` and exclude archive creation. Sizes are from the clean build.
+
+| Release profile | Binary bytes | Archive bytes | Clean build (s) | Source-only rebuild (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Cargo defaults | 56,794,928 | 18,650,140 | 152.8 | 21.1 |
+| Strip symbols | 44,513,264 | 16,626,864 | 129.5 | 20.2 |
+| Strip symbols, ThinLTO, one codegen unit | 35,329,568 | 13,644,278 | 208.4 | 183.2 |
+
+Stripping saved 10.9% of archive bytes and passed the native smoke checks. ThinLTO and one codegen unit saved another 17.9%, but the source-only build took 183.2 seconds against a 24.2-second limit. The release profile uses symbol stripping alone.
+
+In the initial stripped build, Cargo reported 0.42 s for `base64` 0.22.1 via Semlar and SQLx, 0.63 s for 0.23.1 via Laravel, Reqwest, and others, and 0.32 s for 0.13.1 via `spm_precompiled`. Tokenizers took 38.34 s. The `onig_sys` native build script took 7.45 s and the Tree-sitter build script took 4.55 s. These units can overlap. Semlar moved its direct `base64` dependency to 0.23.1 in the dependency refresh. SQLx still requires 0.22.1.
+
+### Tokenizer backends after the dependency refresh
+
+Both candidates used symbol stripping, Laravel Rust 0.2.0, Model2Vec 0.6.0, and Tokenizers 0.23.2 on the same Mac and Rust toolchain. The Cargo timing protocol above also applies here.
+
+| Tokenizer backend | Binary bytes | Archive bytes | Clean build (s) | Source-only rebuilds (s) | Median rebuild (s) |
+| --- | ---: | ---: | ---: | --- | ---: |
+| Oniguruma | 37,055,232 | 13,498,298 | 103.9 | 16.7, 35.9, 26.5 | 26.5 |
+| `fancy-regex` | 36,772,912 | 13,409,615 | 141.5 | 16.0, 18.4, 19.3 | 18.4 |
+
+The rebuild trials alternated which candidate ran first. `fancy-regex` finished faster in all three pairs, with variable timing between rounds. Its clean build took 37.6 s longer in the single clean comparison.
+
+Removing Oniguruma eliminated `onig` and `onig_sys` from the active native build graph. The Oniguruma build spent 7.43 s in the `onig_sys` build script. The alternative spent 9.20 s compiling `fancy-regex` 0.17.0. Tree-sitter 0.27.2 still builds native code, with 5.95 s and 14.44 s in its build script in these clean runs. Cargo units overlap, and the individual clean runs include ordinary timing variation. Both graphs use `base64` 0.23.1 through Semlar, Laravel, and Reqwest, 0.22.1 through SQLx, and 0.13.1 through `spm_precompiled`.
+
+The two builds returned the same token IDs and packed embedding bytes for 17 cases each on `potion-base-32M`, `potion-code-16M-v2`, and `potion-retrieval-32M`. Two cases per model forced the Tokenizers fallback using a lookahead in the tokenizer's split pattern. The frozen Go token fixtures and 512 generated cases from the Go tokenizer oracle passed for each backend. The packaged HTTP servers also returned identical packed embeddings and OpenAI responses for 11 inputs per model. These results met the adoption criteria, and both tokenizer dependency declarations now use `fancy-regex`.
+
 ### Semlar 0.2 retrieval comparison
 
 Measured on an Apple M2 Max running macOS 27.2.1 with PostgreSQL 18.7 on December 2, 2026. The repaired application recovered the 0.1 file and passage hit counts in five model/mode combinations. Code hybrid matched its 28 file hits and returned 21 passage hits against 0.1's 22. For the remaining question, `rust-anything-24`, the correct file ranked first and the passage containing the cycle guard ranked seventh.

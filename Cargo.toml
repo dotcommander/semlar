@@ -23,32 +23,32 @@ name = "semlar-review"
 path = "src/bin/semlar-review.rs"
 
 [dependencies]
-base64 = "0.22"
-blake3 = "1"
-sha2 = "0.11"
-ignore = "0.4"
-rayon = "1"
-regex = "1"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
-laravel-rust = { path = "vendor/laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres", "search"] }
-tree-sitter = "0.25"
-tree-sitter-rust = "0.24"
-tree-sitter-go = "0.25"
-tree-sitter-typescript = "0.23"
-tree-sitter-javascript = "0.25"
-tree-sitter-php = "0.24"
-tree-sitter-python = "0.25"
-notify = "8"
-toml = "0.8"
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-model2vec-rs = { path = "vendor/model2vec-rs", version = "=0.5.1", default-features = false, features = ["onig", "local-only"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
-unicode-general-category = "1"
-tempfile = "3"
-tokenizers = { version = "0.21.4", default-features = false, features = ["onig"] }
+base64 = "0.23.1"
+blake3 = "1.8.9"
+sha2 = "0.11.3"
+ignore = "0.4.35"
+rayon = "1.12.0"
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls-no-provider"] }
+laravel-rust = { path = "vendor/laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres", "search"] }
+tree-sitter = "0.27.2"
+tree-sitter-rust = "0.24.2"
+tree-sitter-go = "0.25.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-php = "0.25.2"
+tree-sitter-python = "0.25.0"
+notify = "9.0.0"
+toml = "1.2.3"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+model2vec-rs = { path = "vendor/model2vec-rs", version = "=0.6.0", default-features = false, features = ["fancy-regex", "local-only"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+unicode-general-category = "1.1.0"
+tempfile = "3.27.0"
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 rust-stemmers = "1.2.0"
 
 [target.'cfg(unix)'.dependencies]
@@ -59,8 +59,14 @@ cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"
 
 [dev-dependencies]
-criterion = { version = "0.5", default-features = false }
-proptest = "1"
+criterion = { version = "0.8.2", default-features = false }
+proptest = "1.12.0"
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
 
 [[bench]]
 name = "long_documents"
@@ -71,3 +77,6 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.release]
+strip = "symbols"

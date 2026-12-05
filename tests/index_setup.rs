@@ -67,7 +67,10 @@ fn index_reports_disabled_pgvector() -> Result<()> {
     let output = fixture.output(BASE, &["index", root.to_str().unwrap(), "--json"], "")?;
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("pgvector") && error.contains("CREATE EXTENSION vector"), "{error}");
+    assert!(
+        error.contains("pgvector") && error.contains("CREATE EXTENSION vector"),
+        "{error}"
+    );
     Ok(())
 }
 
@@ -108,8 +111,15 @@ fn successful_index_keeps_json_and_suggests_ask_and_scoped_search() -> Result<()
     let search = fixture.json(
         BASE,
         &[
-            "search", "What does this project do?", "--root", root.to_str().unwrap(),
-            "--mode", "semantic", "--limit", "1", "--json",
+            "search",
+            "What does this project do?",
+            "--root",
+            root.to_str().unwrap(),
+            "--mode",
+            "semantic",
+            "--limit",
+            "1",
+            "--json",
         ],
     )?;
     let cited = &search["hits"][0];

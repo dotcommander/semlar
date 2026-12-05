@@ -2,10 +2,12 @@ use laravel::{Application, foundation::ApplicationBuilder};
 
 use crate::{config::ModelSettings, routes, services::Encoder};
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .replace_env(crate::config::user::environment())
-        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_migrations(migrations())
         .with_commands(|commands, _| {
             commands.add::<crate::console::model::Model>();
             commands.add::<crate::console::config::Config>();

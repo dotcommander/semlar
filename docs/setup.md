@@ -6,16 +6,25 @@ On Linux x86_64 or arm64, or for a manual Apple Silicon install, run this block.
 
 ```sh
 (
-  set -e
+  set -eu
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)  target=macos-aarch64 ;;
     Linux-x86_64)  target=linux-x86_64 ;;
     Linux-aarch64) target=linux-aarch64 ;;
     *) echo "Unsupported platform" >&2; exit 1 ;;
   esac
-  cd "$(mktemp -d)"
-  release=https://github.com/dotcommander/semlar/releases/download/v0.10.0
-  name=semlar-0.10.0-$target
+  stage=$(mktemp -d)
+  trap 'rm -rf "$stage"' EXIT
+  repo=https://github.com/dotcommander/semlar
+  latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest")
+  tag=${latest#"$repo/releases/tag/"}
+  if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo "Could not resolve the latest Semlar release tag" >&2
+    exit 1
+  fi
+  release=$repo/releases/download/$tag
+  name=semlar-${tag#v}-$target
+  cd "$stage"
   curl -fLO "$release/$name.tar.gz"
   curl -fLO "$release/SHA256SUMS"
   awk -v file="$name.tar.gz" '$2 == file {print; n++} END {exit n != 1}' SHA256SUMS > selected.sha256
@@ -39,11 +48,30 @@ For future shells, add the `export PATH` line to `~/.zshrc` for zsh or `~/.bashr
 From the Semlar checkout, build with Rust 1.99 or later, Cargo, and a C/C++ toolchain.
 
 ```sh
-cargo install --locked --path . --bin semlar --bin semlar-review
+cargo install --locked --path . --bin semlar
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 ```
 
-On a supported macOS or Linux platform, `scripts/package-release` builds the native binary archive in `target/packages/`.
+The optional standalone review helper has a separate source install.
+
+```sh
+cargo install --locked --path . --bin semlar-review
+```
+
+With the release archive, use the built-in `semlar review-context` and `semlar get --patch` commands. [Review commands](commands.md)
+
+## Build release archives
+
+Run packaging from the checkout you intend to distribute. Check that `git rev-parse HEAD` matches the intended release commit and that `git status --porcelain` is empty. The packager builds the files in the working tree.
+
+On a supported macOS or Linux platform, `scripts/package-release` builds the native archive. To build both Linux targets on Debian 12, use Docker with a running daemon and Buildx. The host also needs Python 3.11 or later and Cargo. If the target architecture differs from the builder's host, the builder needs emulation for that platform. Docker Desktop provides it. On other builders, configure QEMU with binfmt support or use a native builder for each architecture.
+
+```sh
+scripts/package-release --docker --target linux-x86_64
+scripts/package-release --docker --target linux-aarch64
+```
+
+Both modes write to `target/packages/` by default, under Cargo's target directory. Pass `--output-dir /path/to/packages` to choose another directory. Existing archives are protected. Use a different output directory for repeat builds on the same builder to reuse its per-architecture caches.
 
 ## Prepare the model
 
@@ -57,23 +85,23 @@ The installer verifies the files against pinned checksums and prints the install
 
 For a custom installation location, pass a dedicated model directory with `--directory`. Repairs replace the complete directory atomically. If an existing directory contains unrelated files, the installer asks you to choose a dedicated destination.
 
-## Start the embedding server on a different port
+## Start the embedding server
 
-Run the following in your first terminal. Bare `semlar` shows the task guide. Use `semlar config set server_host 127.0.0.1` and `semlar config set server_port 9000` to configure its defaults, or override them for one invocation with `--host` and `--port`. Exported `SEMLAR_SERVER_HOST` and `SEMLAR_SERVER_PORT`, followed by legacy `SERVER_HOST` and `SERVER_PORT`, also configure these settings.
+Direct `semlar serve` defaults to `127.0.0.1:8000`. Run the following in your first terminal. To change the defaults, set `server_host` or `server_port` with `semlar config set`. Use `--host` and `--port` for a single invocation. The server also reads `SEMLAR_SERVER_HOST` and `SEMLAR_SERVER_PORT`, followed by the legacy `SERVER_HOST` and `SERVER_PORT` variables.
 
 ```sh
-semlar serve --preload --port 9000
+semlar serve --preload
 ```
 
 In a second terminal, check that the server answers on the same port.
 
 ```sh
-curl -fsS http://127.0.0.1:9000/ready
+curl -fsS http://127.0.0.1:8000/ready
 ```
 
 `GET /health` checks liveness and reports the default encoder load state. `GET /ready` loads the default model and returns 503 if its assets need repair. `--preload` loads before accepting traffic and exits nonzero if loading fails.
 
-Send embedding requests to `http://127.0.0.1:9000/api/embed`. [Example request body](http.md#use-embeddings-in-an-app)
+Send embedding requests to `http://127.0.0.1:8000/api/embed`. [Example request body](http.md#use-embeddings-in-an-app)
 
 ## Use the retrieval model for app embeddings
 
@@ -81,7 +109,7 @@ To match English queries to documents, install the retrieval-tuned model. On a s
 
 ```sh
 semlar model install --model potion-retrieval-32M
-SEMLAR_MODEL=potion-retrieval-32M semlar serve --port 9000
+SEMLAR_MODEL=potion-retrieval-32M semlar serve
 ```
 
 `GET /health` identifies the selected model. `POST /api/embed` returns 512-dimensional vectors as JSON or packed float32. Embed documents and queries with the same model. If you switch from the base model, regenerate stored vectors even though their dimensions match. Repo indexing and search use the base or code model. [Compare latency and retrieval quality](../BENCHMARK.md#fast-embeddings-for-local-apps)
@@ -97,7 +125,7 @@ Registration validates the assets and records their dimensions, token limit and 
 
 ## Run as a service
 
-Follow the [launchd, systemd or Docker instructions](services.md) for startup, readiness, persistent model storage, logs and shutdown.
+The launchd, systemd, and Docker templates configure port `8787`. Follow the service instructions for startup, readiness, persistent model storage, logs, and shutdown. [Managed services](services.md)
 
 ## Create the database
 
