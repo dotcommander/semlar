@@ -1,6 +1,6 @@
 [package]
 name = "semlar"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Serve local text embeddings and retrieve cited passages from code and documents"
@@ -23,6 +23,8 @@ name = "semlar-review"
 path = "src/bin/semlar-review.rs"
 
 [dependencies]
+base64 = "0.22"
+rust-stemmers = "1.2.0"
 blake3 = "1"
 sha2 = "0.11"
 ignore = "0.4"
@@ -42,6 +44,13 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
 unicode-general-category = "1"
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }

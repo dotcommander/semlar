@@ -1,6 +1,7 @@
 //! Application console workflows registered by Laravel.
 mod cluster;
 mod impact;
+mod rg_search;
 use crate::{PassageKind, Ranking, SearchIndex, SearchOptions, services::Encoder, store};
 use anyhow::{Context, Result};
 use laravel::{
@@ -156,19 +157,51 @@ async fn forget(
     Ok(())
 }
 
-/// Find source passages through Laravel Search.
-#[command("search")]
+/// Find cited passages in the index or rank matches from ripgrep.
+#[command(
+    "search",
+    after_help = "Examples:
+  Search an indexed project
+    semlar search 'How are retries handled?' --root .
+
+  Rank current Rust functions without an index or model
+    rg --json -t rust 'retry' . |
+      semlar search 'When do retries stop?' --rg-json - --function-context --mode lexical
+
+  Run a file of questions against the index (one JSON result per line)
+    semlar search --stdin --json < questions.txt"
+)]
 async fn search(
-    #[arg(required_unless_present = "stdin", conflicts_with = "stdin")] query: Option<String>,
+    /// Question or keywords. Quote a multiword query.
+    #[arg(required_unless_present = "stdin", conflicts_with = "stdin")]
+    query: Option<String>,
     /// Read one query per line, returning one JSON result per query.
     #[arg(long, requires = "json")]
     stdin: bool,
+    /// Read matches from an rg --json file. Use - for a pipe. --root defaults to . in this mode.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["stdin", "kinds", "rerank"])]
+    rg_json: Option<PathBuf>,
+    /// With --rg-json, show the Rust function around a hit (up to 2,048 bytes of expansion).
+    #[arg(long, requires = "rg_json")]
+    function_context: bool,
     /// Show the ranking evidence for each hit.
     #[arg(long)]
     explain: bool,
     #[command(flatten)] args: QueryArgs,
     encoder: Inject<Encoder>,
 ) -> laravel::Result<()> {
+    if let Some(input) = rg_json {
+        rg_search::run(
+            &input,
+            query.as_deref().context("missing query")?,
+            &args,
+            function_context,
+            explain,
+            &encoder,
+        )
+        .await?;
+        return Ok(());
+    }
     let index = SearchIndex::new(encoder.indexed_name()?)?;
     if stdin {
         loop {

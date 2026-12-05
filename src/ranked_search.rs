@@ -167,7 +167,7 @@ enum Intent {
 }
 
 #[rustfmt::skip]
-const STOP_WORDS: &[&str] = &[
+pub(crate) const STOP_WORDS: &[&str] = &[
     "a","an","and","are","as","at","be","by","can","do","does","did","find","for","from",
     "how","i","in","into","is","it","of","on","or","our","show","that","the","their",
     "them","there","these","this","to","we","what","when","where","which","while","with",

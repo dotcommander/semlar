@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Build and package the Apple Silicon macOS release executable."""
+import argparse
+import json
+import os
+import platform
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--output-dir", type=Path, help="archive destination (default: target/packages)"
+    )
+    args = parser.parse_args()
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        parser.error("Build this package on an Apple Silicon Mac.")
+
+    root = Path(__file__).resolve().parent.parent
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+        cwd=root,
+    ))
+    package = next(
+        package for package in metadata["packages"]
+        if Path(package["manifest_path"]) == root / "Cargo.toml"
+    )
+    name = f"semlar-{package['version']}-macos-aarch64"
+    output_dir = (args.output_dir or Path(metadata["target_directory"]) / "packages").resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    archive = output_dir / f"{name}.tar.gz"
+    if archive.exists():
+        parser.error(f"Archive already exists: {archive}")
+
+    build = subprocess.run(
+        ["cargo", "build", "--release", "--locked", "--bin", "semlar",
+         "--message-format=json-render-diagnostics"],
+        cwd=root, check=True, stdout=subprocess.PIPE, text=True,
+    )
+    artifacts = (json.loads(line) for line in build.stdout.splitlines())
+    executable = next(
+        entry["executable"] for entry in artifacts
+        if entry.get("reason") == "compiler-artifact" and entry["package_id"] == package["id"]
+        and entry["target"]["name"] == "semlar" and entry.get("executable")
+    )
+    arch = subprocess.check_output(["lipo", "-archs", executable], text=True).strip()
+    if arch != "arm64":
+        parser.error(f"Expected an arm64 macOS executable, found {arch}")
+    with tempfile.TemporaryDirectory(prefix="semlar-package-", dir=output_dir) as staging:
+        staging = Path(staging)
+        staged_archive = staging / archive.name
+        with tarfile.open(staged_archive, "w:gz") as tar:
+            tar.add(executable, arcname=f"{name}/semlar")
+            for filename in (
+                "LICENSE",
+                "THIRD_PARTY.md",
+                "vendor/model2vec-rs/LICENSE",
+                "vendor/model2vec-rs/src/fast_wordpiece/sem/GO-LICENSE",
+                "vendor/laravel-rust/LICENSE.md",
+            ):
+                tar.add(root / filename, arcname=f"{name}/{filename}")
+        # Publish atomically and preserve any concurrently created archive.
+        os.link(staged_archive, archive)
+    print(archive)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

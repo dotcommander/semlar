@@ -2,6 +2,22 @@
 
 **Fast local embeddings for your apps. Cited search for code and document collections.** Run one Semlar process and any app or script on your machine can turn text into vectors over HTTP. For code search, ask a question in your own words and jump to the lines that answer it.
 
+## Try code search
+
+From a checkout with ripgrep (`rg`) installed, ask a question:
+
+```sh
+semlar find --ask 'When do retries stop?'
+```
+
+The first line gives the path and line range, followed by the source excerpt. This search runs locally without a model or database. To restrict candidates to lines matching a regex, pass it before the question:
+
+```sh
+semlar find 'retry|backoff' --ask 'When do retries stop?'
+```
+
+In Semlar’s own checkout, use `semlar find ordered_batch` to see where embedding switches from serial to parallel processing.
+
 ## Get embeddings for your app
 
 After [installing Semlar and downloading the model](#set-up-once), start the server. The embedding endpoint works without PostgreSQL or a repo index.

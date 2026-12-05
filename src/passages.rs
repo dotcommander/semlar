@@ -316,7 +316,7 @@ fn language(path: &Path) -> Option<Language> {
 
 // Explicit traversal keeps syntax depth independent of the worker thread stack.
 // Returning false skips a selected declaration's descendants.
-fn walk_named<'tree>(root: Node<'tree>, mut descend: impl FnMut(Node<'tree>) -> bool) {
+pub(crate) fn walk_named<'tree>(root: Node<'tree>, mut descend: impl FnMut(Node<'tree>) -> bool) {
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();

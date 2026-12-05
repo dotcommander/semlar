@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.5.0
+
+- Ask a question in a checkout with `semlar find --ask 'When do retries stop?'`. The command uses ripgrep and prints the best matching source excerpt. Supply a regex to narrow the candidates.
+
 ## 0.4.0
 
 - Search a registered root against a committed index generation. Scoped search and clustering return that generation, source SHA-256 digests, and byte and line ranges. Inspect the index with `semlar status --root ROOT` or `POST /api/status`.

@@ -115,6 +115,56 @@ pub async fn metadata(model: &str, key: &str) -> Result<Option<String>> {
         .await?)
 }
 
+pub(crate) mod source_files;
+
+pub(crate) fn source_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Apply the same traversal policy to indexing and explicitly supplied worktree paths.
+pub(crate) fn source_walker(
+    root: &Path,
+    include_ignored: bool,
+    select: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> WalkBuilder {
+    let mut walker = WalkBuilder::new(root);
+    if include_ignored {
+        // The root owner explicitly admits files excluded by ignore rules.
+        walker
+            .ignore(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .parents(false);
+    }
+    walker
+        .follow_links(false)
+        .require_git(false)
+        .filter_entry(move |entry| {
+            select(entry.path())
+                && !entry.file_type().is_some_and(|kind| kind.is_symlink())
+                && !(!include_ignored
+                    && entry.depth() > 0
+                    && entry.file_type().is_some_and(|kind| kind.is_dir())
+                    && matches!(
+                        entry.file_name().to_str(),
+                        Some(
+                            "target"
+                                | "vendor"
+                                | "node_modules"
+                                | "dist"
+                                | "build"
+                                | "__pycache__"
+                                | "venv"
+                        )
+                    ))
+        });
+    walker
+}
+
 pub fn identifier_words(text: &str) -> String {
     passages::identifier_words(text)
 }
@@ -407,37 +457,7 @@ async fn refresh_root(
         include_ignored,
     } = admission;
     let mut unchanged_paths = Vec::new();
-    let mut walker = WalkBuilder::new(root);
-    if include_ignored {
-        // The root owner explicitly admits files excluded by ignore rules.
-        walker
-            .ignore(false)
-            .git_ignore(false)
-            .git_global(false)
-            .git_exclude(false)
-            .parents(false);
-    }
-    walker
-        .follow_links(false)
-        .require_git(false)
-        .filter_entry(move |entry| {
-            !entry.file_type().is_some_and(|kind| kind.is_symlink())
-                && !(!include_ignored
-                    && entry.depth() > 0
-                    && entry.file_type().is_some_and(|kind| kind.is_dir())
-                    && matches!(
-                        entry.file_name().to_str(),
-                        Some(
-                            "target"
-                                | "vendor"
-                                | "node_modules"
-                                | "dist"
-                                | "build"
-                                | "__pycache__"
-                                | "venv"
-                        )
-                    ))
-        });
+    let walker = source_walker(Path::new(root), include_ignored, |_| true);
     for entry in walker.build() {
         let entry = entry.with_context(|| format!("walking indexed root {root}"))?;
         if !entry.file_type().is_some_and(|kind| kind.is_file())
@@ -474,10 +494,7 @@ async fn refresh_root(
         }
         let extracted = passages::extract(entry.path(), &text, &|text| model.tokens(text))
             .with_context(|| format!("extracting passages from {path}"))?;
-        let source_sha256 = Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let source_sha256 = source_sha256(text.as_bytes());
         SourceFile::upsert(
             [row!(SourceFile {
                 model: name,
