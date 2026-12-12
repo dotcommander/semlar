@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use model2vec_rs::model::StaticModel;
 use std::{
-    env, fs,
+    env,
     path::{Path, PathBuf},
 };
 use unicode_general_category::{GeneralCategory, get_general_category};
@@ -75,18 +75,8 @@ pub struct Embedder(StaticModel);
 
 impl Embedder {
     pub fn load(dir: &Path) -> Result<Self> {
-        for name in ["tokenizer.json", "model.safetensors", "config.json"] {
-            ensure!(
-                dir.join(name).is_file(),
-                "missing {}",
-                dir.join(name).display()
-            );
-        }
-        Self::from_assets(
-            &fs::read(dir.join("tokenizer.json"))?,
-            &fs::read(dir.join("model.safetensors"))?,
-            &fs::read(dir.join("config.json"))?,
-        )
+        let [tokenizer, config, weights] = search_model::read_assets(dir)?;
+        Self::from_assets(&tokenizer, &weights, &config)
     }
 
     fn from_assets(tokenizer: &[u8], weights: &[u8], config: &[u8]) -> Result<Self> {

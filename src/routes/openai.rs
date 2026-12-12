@@ -42,6 +42,23 @@ struct EmbeddingsRequest {
     encoding_format: Encoding,
 }
 
+fn dimension_error(requested: Option<usize>, name: &str, expected: usize) -> Option<Response> {
+    requested.filter(|&width| width != expected).map(|_| {
+        invalid(
+            format!("dimensions must be {expected} for {name}"),
+            Some("dimensions"),
+        )
+    })
+}
+
+#[test]
+fn audit_rejects_width_changed_since_registration() {
+    let requested = Some(512);
+    assert!(dimension_error(requested, "custom", 512).is_none());
+    assert!(dimension_error(requested, "custom", 256).is_some());
+    assert!(dimension_error(None, "custom", 256).is_none());
+}
+
 const SDK_MODEL_ALIAS: &str = "text-embedding-3-small";
 
 fn default_sdk_model() -> String {
@@ -125,15 +142,12 @@ pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel
         Err(err) => return Ok(invalid(err, Some("model"))),
     };
 
-    if let Some(expected) = encoder.model_dimensions(&selected).await
-        && request
-            .dimensions
-            .is_some_and(|dimensions| dimensions != expected)
+    // Built-in widths are fixed even when assets are unavailable. Registered
+    // widths must come from the same immutable encoder that serves this request.
+    if let Ok(kind) = crate::search_model::ModelKind::parse(&selected)
+        && let Some(error) = dimension_error(request.dimensions, &selected, kind.dimensions())
     {
-        return Ok(invalid(
-            format!("dimensions must be {expected} for {selected}"),
-            Some("dimensions"),
-        ));
+        return Ok(error);
     }
 
     let model = match encoder.load_named(&selected).await {
@@ -147,6 +161,9 @@ pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel
             .with_status(503));
         }
     };
+    if let Some(error) = dimension_error(request.dimensions, model.name(), model.dimensions()) {
+        return Ok(error);
+    }
     let identity = model.identity().to_owned();
     let response = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let encoded = model.encode_batch(&texts, Role::Document)?;

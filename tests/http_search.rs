@@ -1038,6 +1038,31 @@ fn embeddings_route_by_model_and_recover_when_assets_arrive() -> Result<()> {
 }
 
 #[test]
+fn audit_http_root_validation_with_directory_without_database() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let file = data.path().join("file");
+    fs::write(&file, "not a directory")?;
+    let missing = data.path().join("missing");
+    let server = discovery_server(data.path())?;
+    for route in ["/api/search", "/api/context"] {
+        for root in [&missing, &file] {
+            for dir in [".", "child"] {
+                let body = json!({"query":"example", "mode":"lexical", "budget_bytes":512, "root":root, "dir":dir});
+                let (status, response) = server.post(route, &body)?;
+                assert_eq!(status, 422, "{route} {body}: {response}");
+                assert!(
+                    response
+                        .to_string()
+                        .contains("root must be an existing directory"),
+                    "{response}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn context_rejects_conflicting_budgets_without_assets_or_database() -> Result<()> {
     let data = tempfile::tempdir()?;
     let server = discovery_server(data.path())?;

@@ -214,6 +214,71 @@ fn checkout_scope_is_independent_of_output_mode() -> Result<()> {
 
 #[test]
 #[ignore = "requires PostgreSQL and pinned base model assets"]
+fn audit_strict_root_overrides_all_default_and_preserves_explicit_root() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root("strict-root")?;
+    fs::write(root.join("work.rs"), "fn audit_marker() {}\n")?;
+    fixture.index(BASE, &[&root])?;
+    let args = [
+        "search",
+        "audit_marker",
+        "--mode",
+        "lexical",
+        "--strict-root",
+        "--json",
+    ];
+    let output = fixture
+        .command(BASE, &args)
+        .env("SEMLAR_SCOPE", "all")
+        .current_dir(&root)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(value["scope"], "nearest_root");
+    let output = fixture
+        .command(BASE, &args)
+        .env("SEMLAR_SCOPE", "all")
+        .current_dir(fixture.temp.path())
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("current directory is not inside"));
+    let mut explicit = args.to_vec();
+    explicit.extend(["--root", root.to_str().unwrap()]);
+    let output = fixture
+        .command(BASE, &explicit)
+        .env("SEMLAR_SCOPE", "all")
+        .current_dir(fixture.temp.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(value["scope"], "explicit_root");
+    Ok(())
+}
+
+#[test]
+fn audit_strict_root_conflicts_with_all_roots_without_database() -> Result<()> {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_semlar"))
+        .args(["search", "needle", "--strict-root", "--all-roots"])
+        .output()?;
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("--strict-root") && error.contains("--all-roots"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires PostgreSQL and pinned base model assets"]
 fn agent_quick_reference_reuses_citations_and_preserves_patch_output() -> Result<()> {
     let fixture = Fixture::new()?;
     let root = fixture.root("checkout")?;

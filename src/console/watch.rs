@@ -77,18 +77,47 @@ impl EventIntake {
     }
 }
 
+const RETRY_INITIAL: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct Retry {
+    delay: Duration,
+}
+
+impl Retry {
+    fn fail(&mut self, now: Instant) -> Instant {
+        self.delay = if self.delay.is_zero() {
+            RETRY_INITIAL
+        } else {
+            (self.delay * 2).min(RETRY_MAX)
+        };
+        now + self.delay
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     scan_at: Option<Instant>,
     first_scan_at: Option<Instant>,
     admission_at: Option<Instant>,
+    scan_retry: Retry,
+    admission_retry: Retry,
 }
 
 impl Pending {
     fn record(&mut self, admitted: bool, relevant: bool, at: Instant, debounce: Duration) {
         if admitted {
-            let first = *self.first_scan_at.get_or_insert(at);
-            self.scan_at = Some((at + debounce).min(first + debounce * 4));
+            // A retry already covers the entire root. New edits must neither
+            // bypass its backoff nor postpone it with a fresh debounce window.
+            if self.scan_retry.delay.is_zero() {
+                let first = *self.first_scan_at.get_or_insert(at);
+                self.scan_at = Some((at + debounce).min(first + debounce * 4));
+            }
         } else if relevant {
             // Filtered activity can follow an admission settings change.
             self.admission_at.get_or_insert(at + debounce);
@@ -98,6 +127,23 @@ impl Pending {
     fn take_scan(&mut self) {
         self.scan_at = None;
         self.first_scan_at = None;
+    }
+
+    fn retry_scan(&mut self, now: Instant) {
+        self.scan_at = Some(self.scan_retry.fail(now));
+    }
+
+    fn retry_admission(&mut self, now: Instant) {
+        self.admission_at = Some(self.admission_retry.fail(now));
+    }
+
+    fn deregistered(&mut self) {
+        if !self.scan_retry.delay.is_zero() {
+            self.take_scan();
+        }
+        self.admission_at = None;
+        self.scan_retry.reset();
+        self.admission_retry.reset();
     }
 }
 
@@ -240,43 +286,63 @@ impl Watch {
                     // Filtered activity may follow a manual admission change.
                     // Check settings once after debounce, with no idle polling
                     // and no disk scan unless the stored admission changed.
-                    let due_settings = selected.iter_mut().find(|(_, (_, pending))|
-                        pending.admission_at.is_some_and(|at| at <= Instant::now()));
-                    if let Some((root, (status, pending))) = due_settings {
+                    let now = Instant::now();
+                    let due_settings = selected.iter_mut()
+                        .filter_map(|(root, (status, pending))| {
+                            pending.admission_at.filter(|at| *at <= now)
+                                .map(|at| (at, root, status, pending))
+                        })
+                        .min_by(|a, b| (a.0, &*a.1).cmp(&(b.0, &*b.1)));
+                    if let Some((_, root, status, pending)) = due_settings {
                         pending.admission_at = None;
                         match registered_root::admission(name, root).await {
                             Ok(Some((notes_only, include_ignored))) => {
+                                pending.admission_retry.reset();
                                 if include_ignored != status.include_ignored || notes_only != status.notes_only {
                                     pending.record(true, true, Instant::now(), Duration::ZERO);
                                 }
                                 status.notes_only = notes_only;
                                 status.include_ignored = include_ignored;
                             }
-                            Ok(None) => {},
-                            Err(error) => emit(self.json, serde_json::json!({"event":"error", "root":root,
-                                "message":error.to_string()}))?,
+                            Ok(None) => pending.deregistered(),
+                            Err(error) => {
+                                pending.retry_admission(Instant::now());
+                                emit(self.json, serde_json::json!({"event":"error", "root":root,
+                                    "message":error.to_string()}))?;
+                            }
                         }
                     }
                     // Return to signal selection between roots. A pending shutdown
                     // finishes only the transaction that was already in flight.
                     let due = due_root(&selected, Instant::now());
                     if let Some(root) = due {
-                        selected.get_mut(&root).unwrap().1.take_scan();
+                        let pending = &mut selected.get_mut(&root).unwrap().1;
+                        pending.take_scan();
                         let sync = async {
                             let state = registered_root::check_freshness(name, &root).await?;
-                            crate::require!(state.snapshot.registered, "root is no longer registered; run semlar index to register it again");
-                            if state.fresh { return Ok::<_, laravel::Error>(None); }
-                            freshness::refresh_root(&model, &state.snapshot).await.map(Some)
+                            if !state.snapshot.registered { return Ok::<_, laravel::Error>((false, None)); }
+                            if state.fresh { return Ok((true, None)); }
+                            freshness::refresh_root(&model, &state.snapshot).await.map(|refreshed| (true, Some(refreshed)))
                         }.await;
                         match sync {
-                            Ok(Some(refreshed)) => {
-                                let mut event = serde_json::to_value(refreshed)?;
-                                event["event"] = "refreshed".into();
-                                emit(self.json, event)?;
+                            Ok((true, refreshed)) => {
+                                pending.scan_retry.reset();
+                                if let Some(refreshed) = refreshed {
+                                    let mut event = serde_json::to_value(refreshed)?;
+                                    event["event"] = "refreshed".into();
+                                    emit(self.json, event)?;
+                                }
                             }
-                            Ok(None) => {},
-                            Err(error) => emit(self.json, serde_json::json!({"event":"error", "root":root,
-                                "message":error.to_string()}))?,
+                            Ok((false, _)) => {
+                                pending.deregistered();
+                                emit(self.json, serde_json::json!({"event":"error", "root":root,
+                                    "message":"root is no longer registered; run semlar index to register it again"}))?;
+                            }
+                            Err(error) => {
+                                pending.retry_scan(Instant::now());
+                                emit(self.json, serde_json::json!({"event":"error", "root":root,
+                                    "message":error.to_string()}))?;
+                            }
                         }
                     }
                 }
@@ -385,6 +451,62 @@ mod tests {
         Event, EventKind,
         event::{AccessKind, CreateKind, Flag, ModifyKind, RemoveKind, RenameMode},
     };
+
+    #[test]
+    fn audit_retries_back_off_without_events_and_reset() {
+        let now = Instant::now();
+        let mut pending = Pending::default();
+        pending.retry_admission(now);
+        pending.retry_scan(now);
+        assert_eq!(pending.admission_at, Some(now + RETRY_INITIAL));
+        assert_eq!(pending.scan_at, Some(now + RETRY_INITIAL));
+        for _ in 0..12 {
+            pending.retry_admission(now);
+            pending.retry_scan(now);
+        }
+        assert_eq!(pending.admission_at, Some(now + RETRY_MAX));
+        assert_eq!(pending.scan_at, Some(now + RETRY_MAX));
+        pending.admission_retry.reset();
+        pending.scan_retry.reset();
+        pending.retry_admission(now);
+        pending.retry_scan(now);
+        assert_eq!(pending.admission_at, Some(now + RETRY_INITIAL));
+        assert_eq!(pending.scan_at, Some(now + RETRY_INITIAL));
+        pending.deregistered();
+        assert!(pending.admission_at.is_none());
+        assert!(pending.scan_at.is_none());
+        pending.retry_scan(now);
+        assert_eq!(pending.scan_at, Some(now + RETRY_INITIAL));
+    }
+
+    #[test]
+    fn audit_retry_deadline_survives_events_and_other_roots_are_due() {
+        let now = Instant::now();
+        let mut selected = BTreeMap::new();
+        selected.insert(PathBuf::from("a"), ((), Pending::default()));
+        selected.insert(PathBuf::from("b"), ((), Pending::default()));
+        let a = &mut selected.get_mut(Path::new("a")).unwrap().1;
+        a.retry_scan(now);
+        a.retry_admission(now);
+        a.record(true, true, now, Duration::from_millis(50));
+        a.record(false, true, now, Duration::from_millis(50));
+        assert_eq!(a.scan_at, Some(now + RETRY_INITIAL));
+        a.record(true, true, now, Duration::from_secs(10));
+        assert_eq!(a.scan_at, Some(now + RETRY_INITIAL));
+        assert_eq!(a.admission_at, Some(now + RETRY_INITIAL));
+        selected.get_mut(Path::new("b")).unwrap().1.record(
+            true,
+            true,
+            now,
+            Duration::from_millis(50),
+        );
+        assert_eq!(
+            due_root(&selected, now + Duration::from_millis(50)),
+            Some("b".into())
+        );
+        selected.get_mut(Path::new("b")).unwrap().1.take_scan();
+        assert_eq!(due_root(&selected, now + RETRY_INITIAL), Some("a".into()));
+    }
 
     #[test]
     fn continuous_edits_keep_a_hard_deadline_and_due_roots_are_fair() {

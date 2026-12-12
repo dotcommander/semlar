@@ -348,9 +348,8 @@ impl QueryRequest {
             laravel::abort!(422, "limit must be between 1 and 1000");
         }
         // Scoped retrieval resolves registration inside its search snapshot.
-        if self.options(false).relative_directory()?.is_none()
-            && let Some(root) = &self.root
-        {
+        self.options(false).relative_directory()?;
+        if let Some(root) = &self.root {
             let path = std::path::Path::new(root).canonicalize().map_err(|_| {
                 laravel::Error::new(422, anyhow::anyhow!("root must be an existing directory"))
             })?;
@@ -381,6 +380,21 @@ impl QueryRequest {
             explain,
             rerank: self.rerank,
         }
+    }
+}
+
+#[test]
+fn audit_directory_filter_never_skips_root_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing");
+    for dir in [None, Some("."), Some("child")] {
+        let mut query: QueryRequest = serde_json::from_value(json!({
+            "query": "worker", "root": missing, "dir": dir,
+        }))
+        .unwrap();
+        assert!(query.validate_input().is_err());
+        query.root = Some(tmp.path().to_str().unwrap().to_owned());
+        query.validate_input().unwrap();
     }
 }
 

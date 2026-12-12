@@ -23,7 +23,7 @@ use std::{
 #[derive(clap::Args)]
 struct ScopeFlags {
     /// Search all registered roots for the selected model.
-    #[arg(long, conflicts_with_all = ["root", "refresh"])]
+    #[arg(long, conflicts_with_all = ["root", "refresh", "strict_root"])]
     all_roots: bool,
     /// Fail when the current directory has no registered ancestor.
     #[arg(long)]

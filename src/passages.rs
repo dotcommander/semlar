@@ -56,6 +56,20 @@ impl serde::Serialize for Passage {
 }
 
 pub(crate) const MAX_CHUNK_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+// Bound expanded metadata, including shared headings that downstream
+// indexing may materialize for every passage.
+const MAX_INDEX_METADATA_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+struct IndexMetadataTooLarge;
+
+impl std::fmt::Display for IndexMetadataTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("index passage metadata exceeds the 8 MiB limit")
+    }
+}
+
+impl std::error::Error for IndexMetadataTooLarge {}
 
 #[derive(Debug)]
 pub(crate) struct ChunkResponseTooLarge;
@@ -331,6 +345,7 @@ fn extract_inner(
     let mut lines = vec![0];
     lines.extend(text.match_indices('\n').map(|(at, _)| at + 1));
     let mut passages = Vec::new();
+    let mut index_metadata_remaining = MAX_INDEX_METADATA_BYTES;
     let mut cursor = 0;
     for span in spans {
         // AST selections are disjoint. Recovery nodes occasionally overlap and
@@ -350,6 +365,7 @@ fn extract_inner(
             tokens,
             &mut passages,
             &mut response_budget,
+            &mut index_metadata_remaining,
             &call_ranges,
         )?;
         append_chunks(
@@ -364,6 +380,7 @@ fn extract_inner(
             tokens,
             &mut passages,
             &mut response_budget,
+            &mut index_metadata_remaining,
             &call_ranges,
         )?;
         cursor = span.end;
@@ -380,6 +397,7 @@ fn extract_inner(
         tokens,
         &mut passages,
         &mut response_budget,
+        &mut index_metadata_remaining,
         &call_ranges,
     )?;
     Ok((passages, structure))
@@ -687,8 +705,26 @@ fn append_chunks(
     tokens: &impl Fn(&str) -> Result<usize>,
     output: &mut Vec<Passage>,
     response_budget: &mut Option<ResponseBudget>,
+    index_metadata_remaining: &mut usize,
     call_ranges: &[std::ops::Range<usize>],
 ) -> Result<()> {
+    // Compute once per span, not per chunk. Arc-backed headings still count
+    // at their full expanded size for each passage.
+    let metadata_bytes = if response_budget.is_none() {
+        if let Some(span) = span {
+            span.parent_headings
+                .iter()
+                .try_fold(span.symbol.len(), |size, heading| {
+                    size.checked_add(heading.len())
+                })
+                .and_then(|size| size.checked_add(span.signature.len()))
+                .ok_or(IndexMetadataTooLarge)?
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     while start < end {
         let mut cut = if end - start <= CHUNK_BYTES {
             end
@@ -733,6 +769,10 @@ fn append_chunks(
                     std::io::Write::write_all(budget, b",").map_err(|_| ChunkResponseTooLarge)?;
                 }
                 serde_json::to_writer(budget, &fields).map_err(|_| ChunkResponseTooLarge)?;
+            } else {
+                *index_metadata_remaining = index_metadata_remaining
+                    .checked_sub(metadata_bytes)
+                    .ok_or(IndexMetadataTooLarge)?;
             }
             output.push(Passage {
                 symbol: span.map_or_else(String::new, |span| span.symbol.clone()),
@@ -976,6 +1016,29 @@ mod tests {
         assert!(!supported(Path::new("work.mjs")));
         assert!(!supported(Path::new("work.cjs")));
         assert_eq!(structural_capability(Path::new("data.bin")), "unsupported");
+    }
+
+    #[test]
+    fn audit_index_metadata_rejects_amplified_headings() {
+        let text = format!("# {}\n## child\n{}", "a".repeat(32_768), "x".repeat(32_768));
+        let error = extract_for_index(Path::new("notes.md"), &text, &count).unwrap_err();
+        assert!(error.is::<IndexMetadataTooLarge>());
+    }
+
+    #[test]
+    fn audit_index_metadata_preserves_ordinary_passages() {
+        let text = "# Parent\n## Child\nSome text.\n";
+        let (passages, _) = extract_for_index(Path::new("notes.md"), text, &count).unwrap();
+        assert_eq!(passages.len(), 2);
+        assert_eq!(passages[1].symbol, "Child");
+        assert_eq!(passages[1].parent_headings[0].as_ref(), "Parent");
+        assert_eq!(
+            passages.iter().map(|p| p.text.as_str()).collect::<String>(),
+            text
+        );
+        let (code, _) = extract_for_index(Path::new("source.rs"), "fn work() {}", &count).unwrap();
+        assert_eq!(code[0].symbol, "work");
+        assert_eq!(code[0].signature, "fn work()");
     }
 
     #[test]

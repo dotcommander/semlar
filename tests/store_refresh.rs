@@ -371,6 +371,29 @@ fn forget_removes_offline_root_and_unblocks_rebuild_without_changing_other_evide
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "requires PostgreSQL and pinned base model assets"]
+fn audit_forget_absolute_symlink_does_not_remove_its_registered_target() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let a = fixture.root("forget-a")?;
+    let b = fixture.root("forget-b")?;
+    fs::write(a.join("a.rs"), "fn audit_a() {}\n")?;
+    fs::write(b.join("b.rs"), "fn audit_b() {}\n")?;
+    fixture.index(BASE, &[&a, &b])?;
+    fs::remove_dir_all(&a)?;
+    std::os::unix::fs::symlink(&b, &a)?;
+    let args = ["forget", a.to_str().unwrap(), "--json"];
+    assert_eq!(fixture.json(BASE, &args)?["roots"], 1);
+    let repeated = fixture.json(BASE, &args)?;
+    assert_eq!(repeated["root"], a.to_str().unwrap());
+    assert_eq!(repeated["roots"], 0);
+    assert_eq!(repeated["files"], 0);
+    assert_eq!(repeated["passages"], 0);
+    assert_eq!(fixture.hit(BASE, "audit_b")?["symbol"], "audit_b");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires PostgreSQL and pinned base model assets"]
 fn failed_forget_rolls_back_registration_passages_calls_and_retired_citations() -> Result<()> {

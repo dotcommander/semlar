@@ -1254,12 +1254,16 @@ fn finish_edit_run(hunk: &mut Hunk, first_change: usize, removed: &[&str]) {
     change.columns = prefix.min(shorter - suffix)..new.len() - suffix.min(shorter - prefix);
 }
 
+// Bound path duplication across hunks independently of the input patch size.
+const EXPANDED_PATH_BYTES_LIMIT: usize = 8 * 1024 * 1024;
+
 pub(super) fn parse(patch: &str) -> Result<Vec<Hunk>> {
     let lines: Vec<_> = patch.split_terminator('\n').collect();
     let line_offsets: Vec<_> = std::iter::once(0)
         .chain(patch.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
     let mut hunks = Vec::new();
+    let mut expanded_path_bytes = 0usize;
     let mut path: Option<String> = None;
     let mut old_path: Option<String> = None;
     let mut old_header = "";
@@ -1309,13 +1313,18 @@ pub(super) fn parse(patch: &str) -> Result<Vec<Hunk>> {
                 .as_ref()
                 .context("unified hunk has no new-side file header")?;
             let deleted = file_path == "/dev/null";
+            let hunk_path = if deleted {
+                old_path.as_ref().unwrap_or(file_path)
+            } else {
+                file_path
+            };
+            expanded_path_bytes = expanded_path_bytes
+                .checked_add(hunk_path.len())
+                .filter(|&bytes| bytes <= EXPANDED_PATH_BYTES_LIMIT)
+                .context("expanded patch path bytes exceed 8 MiB limit")?;
             let mut hunk = Hunk {
                 bytes: byte_start..byte_start,
-                path: if deleted {
-                    old_path.clone().unwrap_or_else(|| file_path.clone())
-                } else {
-                    file_path.clone()
-                },
+                path: hunk_path.clone(),
                 deleted,
                 start,
                 count,
@@ -1469,6 +1478,48 @@ mod tests {
         assert_eq!(context, "a");
         assert_eq!(counter.append(&mut context, "b", 0, 1).unwrap(), Some(1));
         assert_eq!(context, "ab");
+    }
+
+    #[test]
+    fn audit_expanded_path_budget_bounds_added_and_deleted_hunks() {
+        let path = "x".repeat(EXPANDED_PATH_BYTES_LIMIT / 8);
+        for deleted in [false, true] {
+            let mut patch = if deleted {
+                format!("--- a/{path}\n+++ /dev/null\n")
+            } else {
+                format!("--- a/x\n+++ b/{path}\n")
+            };
+            let hunk = if deleted {
+                "@@ -1 +0,0 @@\n-old\n"
+            } else {
+                "@@ -1 +1 @@\n-old\n+new\n"
+            };
+            for _ in 0..8 {
+                patch.push_str(hunk);
+            }
+            assert!(patch.len() < 8 * 1024 * 1024);
+            let parsed = parse(&patch).unwrap();
+            assert_eq!(parsed.len(), 8);
+            assert!(parsed.iter().all(|hunk| hunk.path == path));
+            drop(parsed);
+            patch.push_str(hunk);
+            assert_eq!(
+                parse(&patch).unwrap_err().to_string(),
+                "expanded patch path bytes exceed 8 MiB limit"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_ordinary_multi_hunk_citations_preserve_path_and_text() {
+        let patch = "--- a/src/file.rs\n+++ b/src/file.rs\n@@ -1 +1 @@\n-old\n+new\n@@ -3 +3 @@\n-before\n+after\n";
+        let hunks = parse(patch).unwrap();
+        assert_eq!(hunks.len(), 2);
+        let handle = format!("patch1-{}-2", blake3::hash(patch.as_bytes()));
+        let evidence = resolve_patch(patch, &handle).unwrap();
+        assert_eq!(evidence.path, "src/file.rs");
+        assert_eq!(evidence.text, "@@ -3 +3 @@\n-before\n+after\n");
+        assert_eq!(evidence.handle, handle);
     }
 
     #[test]

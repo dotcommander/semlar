@@ -44,7 +44,7 @@ pub(crate) async fn resolve_scope(
         tx.commit().await?;
         return Ok(ResolvedScope::Explicit(registered.into()));
     }
-    if all || crate::config::user::default_scope()? == "all" {
+    if all || (!strict && crate::config::user::default_scope()? == "all") {
         return Ok(ResolvedScope::All);
     }
     if let Some(path) = super::nearest_ancestor(model, &std::env::current_dir()?).await? {

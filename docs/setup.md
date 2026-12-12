@@ -36,7 +36,7 @@ semlar model install
 
 The installer verifies the files against pinned checksums and prints the installed directory. To use files you already have, pass `--source /path/to/assets`. From the checkout, `./scripts/setup-model` runs the same installer.
 
-For a custom installation location, pass a dedicated model directory with `--directory`. Repairs replace the complete directory atomically. If an existing directory contains unrelated files, the installer asks you to choose a dedicated destination.
+For a custom installation location, pass a dedicated model directory with `--directory`. Repairs replace the complete directory atomically. If an existing directory contains unrelated files, the installer asks you to choose a dedicated destination. If unrelated files arrive during a repair, the installer keeps the displaced directory and prints its recovery path.
 
 ## Start the embedding server
 
@@ -74,7 +74,7 @@ semlar model register local-model --source /path/to/model \
   --query-prefix 'query: ' --document-prefix 'passage: '
 ```
 
-Registration validates the assets and records their dimensions, token limit and identity. Use the registered ID in embedding and chunk requests, or set `SEMLAR_MODEL` for an embedding-only server. Built-in model IDs and the OpenAI alias are reserved. Native embedding requests choose query or document role. OpenAI embeddings use the document role. [API details and truncation reporting](http.md)
+Registration validates the assets and records their dimensions, token limit and identity. Use the original spelling when replacing a registration. IDs that differ only in ASCII case conflict. Replacement reclaims the previous managed assets once no registration references them. Use the registered ID in embedding and chunk requests, or set `SEMLAR_MODEL` for an embedding-only server. Built-in model IDs and the OpenAI alias are reserved. Native embedding requests choose query or document role. OpenAI embeddings use the document role. [API details and truncation reporting](http.md)
 
 ## Run as a service
 

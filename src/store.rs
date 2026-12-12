@@ -462,43 +462,50 @@ impl RefreshStats {
     }
 }
 
+fn forget_path(root: &Path) -> anyhow::Result<String> {
+    // An absolute argument names a registration, not the current filesystem
+    // object at that path. Retrying after a move must not follow a new alias.
+    let path = if root.is_absolute() {
+        root.to_owned()
+    } else {
+        root.canonicalize()
+            .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(root)))?
+    };
+    Ok(path
+        .to_str()
+        .context("index roots must be valid UTF-8 paths")?
+        .to_owned())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn audit_absolute_forget_identity_survives_replacement() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("original");
+    std::fs::create_dir(&root)?;
+    let original = forget_path(&root)?;
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&root, &moved)?;
+    std::os::unix::fs::symlink(&moved, &root)?;
+    assert_eq!(forget_path(&root)?, original);
+    assert_ne!(forget_path(&root)?, forget_path(&moved)?);
+    Ok(())
+}
+
 /// Retire one registered root without consulting source files or loading a model.
 /// The model's refresh lock protects both registration and passage retirement.
 /// A repeated removal returns zero counts.
 pub async fn forget(name: &str, root: &Path) -> Result<ForgetStats> {
     let table = passage_table(name)?;
-    let requested = root
-        .to_str()
-        .context("index roots must be valid UTF-8 paths")?
-        .to_owned();
+    let resolved = forget_path(root)?;
     search::without_syncing(async || {
-        db::transaction(async |_| {
+        db::transaction(async |tx| {
             lock_model(name).await?;
-            let registered: BTreeSet<String> = SourceRoot::query()
-                .filter(SourceRoot::model.eq(name))
-                .pluck(SourceRoot::path)
-                .await?
-                .into_iter()
-                .collect();
-            let resolved = if registered.contains(&requested) {
-                requested
-            } else {
-                let path = root.canonicalize().or_else(|_| {
-                    if root.is_absolute() {
-                        Ok(root.to_owned())
-                    } else {
-                        std::env::current_dir().map(|cwd| cwd.join(root))
-                    }
-                })?;
-                path.to_str()
-                    .context("index roots must be valid UTF-8 paths")?
-                    .to_owned()
-            };
             let mut stats = ForgetStats {
                 root: resolved.clone(),
                 ..Default::default()
             };
-            if !registered.contains(&resolved) {
+            if !crate::registered_root::contains(tx, name, &resolved).await? {
                 return Ok(stats);
             }
             let mut after = 0_i64;

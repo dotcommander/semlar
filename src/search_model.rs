@@ -11,6 +11,7 @@ mod registry;
 pub use registry::{
     embedding_model_dir, register_model, registered_model, registered_models, validate_embedding_id,
 };
+pub(crate) use registry::{read_assets, remove_bundle};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Role {
@@ -87,23 +88,14 @@ pub struct SearchModel {
 impl SearchModel {
     pub fn load(name: &str, dir: &Path) -> Result<Self> {
         let kind = ModelKind::parse(name)?;
-        let read = |asset: &str| {
-            fs::read(dir.join(asset)).with_context(|| {
-                format!(
-                    "reading {} (run semlar model install --model {name} or set SEMLAR_MODEL_DIR)",
-                    dir.join(asset).display()
-                )
-            })
-        };
-        let tokenizer = read("tokenizer.json")?;
-        let config = read("config.json")?;
-        let weights = read("model.safetensors")?;
-        let mut digest = blake3::Hasher::new();
-        for asset in [&tokenizer, &config, &weights] {
-            digest.update(&(asset.len() as u64).to_le_bytes());
-            digest.update(asset);
-        }
-        let asset_digest = digest.finalize().to_hex();
+        let assets = read_assets(dir).with_context(|| {
+            format!(
+                "loading {} (run semlar model install --model {name} or set SEMLAR_MODEL_DIR)",
+                dir.display()
+            )
+        })?;
+        let asset_digest = registry::digest_assets(&assets);
+        let [tokenizer, config, weights] = assets;
         if kind == ModelKind::Retrieval {
             ensure!(
                 asset_digest.as_str() == RETRIEVAL_ASSET_DIGEST,

@@ -1,5 +1,13 @@
 # Release notes
 
+## 0.10.1
+
+- `semlar watch` retries failed scans and settings lookups without waiting for another edit. The delay starts at 250 ms and doubles up to 30 seconds.
+- `--strict-root` now overrides global search defaults. Choose either `--strict-root` or `--all-roots`, not both. HTTP search and context validate the root even with a directory filter.
+- `semlar forget` matches absolute paths exactly, so retrying after a move cannot remove the target of a replacement symlink.
+- Model repairs preserve unrelated files that arrive during installation. Replace registered models using the original ID spelling. Semlar reclaims unreferenced managed assets and checks embedding dimensions against the model serving the request.
+- Review limits the total path bytes across patch hunks to 8 MiB. Indexing limits expanded passage metadata to 8 MiB per file.
+
 ## 0.10.0
 
 - Use `semlar list` to find commands and `semlar config` to keep settings across shell sessions. Use `semlar watch` to keep a registered root current as files change.

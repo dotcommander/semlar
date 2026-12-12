@@ -135,7 +135,7 @@ fn install_inner(model: ModelKind, source: Option<&Path>, directory: Option<&Pat
     File::open(stage.path().join("installation.json"))?.sync_all()?;
     #[cfg(unix)]
     File::open(stage.path())?.sync_all()?;
-    publish(stage.path(), &destination)?;
+    publish(stage, &destination)?;
     #[cfg(unix)]
     File::open(&parent)?.sync_all()?;
     println!("{}", destination.display());
@@ -206,15 +206,18 @@ fn validate_destination(destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn publish(stage: &Path, destination: &Path) -> Result<()> {
+fn publish(stage: tempfile::TempDir, destination: &Path) -> Result<()> {
     if !destination.exists() {
-        return fs::rename(stage, destination).context("publishing verified model installation");
+        fs::rename(stage.path(), destination).context("publishing verified model installation")?;
+        // Nothing at the old name belongs to us after a successful rename.
+        let _ = stage.keep();
+        return Ok(());
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         rustix::fs::renameat_with(
             rustix::fs::CWD,
-            stage,
+            stage.path(),
             rustix::fs::CWD,
             destination,
             rustix::fs::RenameFlags::EXCHANGE,
@@ -222,11 +225,29 @@ fn publish(stage: &Path, destination: &Path) -> Result<()> {
         .context(
             "atomically replacing model installation; previous installation preserved on failure",
         )?;
+        // After EXCHANGE this path holds the *old* installation. Never let
+        // TempDir recursively delete files added by a non-installer writer.
+        let displaced = stage.keep();
+        if let Err(error) = retire_installation(&displaced) {
+            eprintln!(
+                "New model installed; preserved previous files at {}: {error:#}",
+                displaced.display()
+            );
+        }
         Ok(())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     anyhow::bail!(
         "atomic replacement of existing models requires macOS or Linux; choose a new --directory"
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn retire_installation(directory: &Path) -> Result<()> {
+    validate_destination(directory)?;
+    crate::search_model::remove_bundle(
+        directory,
+        [ASSETS[0], ASSETS[1], ASSETS[2], "installation.json"],
     )
 }
 
@@ -535,8 +556,26 @@ mod tests {
             panic!("verified local files must avoid downloads")
         })
         .unwrap();
-        publish(stage.path(), &destination).unwrap();
+        let displaced = stage.path().to_owned();
+        publish(stage, &destination).unwrap();
         assert_bundle(&destination, &replacement);
-        assert_bundle(stage.path(), &previous);
+        assert!(!displaced.exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn audit_exchange_preserves_files_added_during_staging() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let destination = parent.path().join("model");
+        fs::create_dir(&destination)?;
+        validate_destination(&destination)?;
+        let stage = tempfile::tempdir_in(parent.path())?;
+        let displaced = stage.path().to_owned();
+        fs::write(stage.path().join("config.json"), b"new")?;
+        fs::write(destination.join("notes.txt"), b"keep")?;
+        publish(stage, &destination)?;
+        assert_eq!(fs::read(destination.join("config.json"))?, b"new");
+        assert_eq!(fs::read(displaced.join("notes.txt"))?, b"keep");
+        Ok(())
     }
 }

@@ -155,12 +155,6 @@ class Server:
                 self.process.wait(timeout=10)
         self.log.close()
 
-    def __enter__(self):
-        return self.wait()
-
-    def __exit__(self, *_):
-        self.close()
-
 
 @contextlib.contextmanager
 def server(binary, root, sources, **kwargs):
