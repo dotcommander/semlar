@@ -300,10 +300,11 @@ fn indexed_review_keeps_patch_coverage_independent_of_stale_or_unindexed_edits()
         token_review["tokenizer"],
         format!("{}/wordpiece", common::BASE)
     );
-    let legacy = fixture.output(
+    let strict = fixture.output(
         common::BASE,
         &[
-            "review-context",
+            "review",
+            "--require-index",
             "--root",
             root.to_str().unwrap(),
             "--budget",
@@ -312,10 +313,10 @@ fn indexed_review_keeps_patch_coverage_independent_of_stale_or_unindexed_edits()
         ],
         PATCH,
     )?;
-    assert!(!legacy.status.success());
-    let legacy: Value = serde_json::from_slice(&legacy.stdout)?;
-    assert_eq!(legacy["status"], "partial");
-    assert_eq!(legacy["patch_sources"].as_array().unwrap().len(), 2);
+    assert!(!strict.status.success());
+    let strict: Value = serde_json::from_slice(&strict.stdout)?;
+    assert_eq!(strict["index_evidence"]["status"], "partial");
+    assert_eq!(strict["patch_sources"].as_array().unwrap().len(), 2);
     Ok(())
 }
 

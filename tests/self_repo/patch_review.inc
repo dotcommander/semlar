@@ -14,7 +14,8 @@ fn review_parallel_encoding_change_and_find_its_callers() -> Result<()> {
     let output = fixture.output(
         BASE,
         &[
-            "review-context",
+            "review",
+            "--require-index",
             "--root",
             root.to_str().context("UTF-8 checkout")?,
             "--budget",
@@ -25,8 +26,12 @@ fn review_parallel_encoding_change_and_find_its_callers() -> Result<()> {
     )?;
     let review: Value = serde_json::from_slice(&output.stdout)
         .with_context(|| String::from_utf8_lossy(&output.stderr).into_owned())?;
-    ensure!(matches!(review["status"].as_str(), Some("complete" | "partial"))
-        && output.status.success() == (review["status"] == "complete"), "unexpected coverage: {review}");
+    let status = review["index_evidence"]["status"].as_str();
+    ensure!(
+        matches!(status, Some("complete" | "partial"))
+            && output.status.success() == (status == Some("complete")),
+        "unexpected coverage: {review}"
+    );
     let used = review["used_tokens"]
         .as_u64()
         .context("missing token count")?;
@@ -51,11 +56,11 @@ fn review_parallel_encoding_change_and_find_its_callers() -> Result<()> {
     );
     assert_citation(&fixture, BASE, changed)?;
     println!(
-        "Patch review: cited src/search_model.rs:{threshold} using {used}/1200 tokens. Unmatched hunks: {}",
-        review["unmatched_hunks"]
+        "Patch review: cited src/search_model.rs:{threshold} using {used}/1200 tokens. Hunks: {}",
+        review["index_evidence"]["hunks"]
     );
 
-    // Spend one follow-up on the citation that review-context returned.
+    // Spend one follow-up on the citation that review returned.
     let impact = fixture.json(BASE, &["impact", handle(changed), "--limit", "5", "--json"])?;
     ensure!(
         impact["ambiguous"] == false,

@@ -1,10 +1,6 @@
 //! Source extraction, local inference and cited retrieval for Semlar.
 use anyhow::{Context, Result, bail, ensure};
-use model2vec_rs::model::StaticModel;
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+use std::{env, path::PathBuf};
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 macro_rules! fail {
@@ -27,6 +23,8 @@ mod config;
 mod console;
 pub mod evidence;
 pub mod impact;
+mod indexed_model;
+pub use indexed_model::IndexedModel;
 pub mod models;
 mod routes;
 mod services;
@@ -49,7 +47,9 @@ pub use retrieval::{
     ContextResult, ContextSource, Hit, PassageKind, Ranking, SearchIndex, SearchOptions,
     SearchResult,
 };
-pub use search_model::{CODE_MODEL, RETRIEVAL_MODEL, SearchModel, search_model_dir};
+pub use search_model::{
+    CODE_MODEL, EncodedBatch, RETRIEVAL_MODEL, Role, SearchModel, search_model_dir,
+};
 
 pub const MODEL: &str = "potion-base-32M";
 pub const DIM: usize = 512;
@@ -64,65 +64,25 @@ pub fn default_model_dir() -> Result<PathBuf> {
     Ok(root.join("sem-rs/models").join(MODEL))
 }
 
-/// Keep the pinned base tokenizer compatible with sugarme v0.3.0.
-fn base_tokenizer_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut tokenizer: serde_json::Value = serde_json::from_slice(bytes)?;
-    tokenizer["normalizer"]["strip_accents"] = false.into();
-    Ok(serde_json::to_vec(&tokenizer)?)
-}
-
-pub struct Embedder(StaticModel);
-
-impl Embedder {
-    pub fn load(dir: &Path) -> Result<Self> {
-        let [tokenizer, config, weights] = search_model::read_assets(dir)?;
-        Self::from_assets(&tokenizer, &weights, &config)
-    }
-
-    fn from_assets(tokenizer: &[u8], weights: &[u8], config: &[u8]) -> Result<Self> {
-        let model = StaticModel::from_bytes(
-            base_tokenizer_bytes(tokenizer)?,
-            weights,
-            config,
-            Some(true),
-        )?
-        .retain_unknown_row()?;
+pub(crate) fn validate_batch(texts: &[String]) -> Result<()> {
+    ensure!(
+        !texts.is_empty(),
+        "field \"texts\" must be a non-empty array of strings"
+    );
+    ensure!(
+        texts.len() <= MAX_BATCH,
+        "embed batch exceeds maximum count: maximum {MAX_BATCH}"
+    );
+    for (i, text) in texts.iter().enumerate() {
         ensure!(
-            model.dim() == DIM,
-            "expected {DIM} dimensions, found {}",
-            model.dim()
+            !text.trim_start().is_empty(),
+            "embed batch item {i}: empty input"
         );
-        Ok(Self(model))
-    }
-
-    pub fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        ensure!(
-            !texts.is_empty(),
-            "field \"texts\" must be a non-empty array of strings"
-        );
-        ensure!(
-            texts.len() <= MAX_BATCH,
-            "embed batch exceeds maximum count: maximum {MAX_BATCH}"
-        );
-        for (i, text) in texts.iter().enumerate() {
-            ensure!(
-                !text.trim_start().is_empty(),
-                "embed batch item {i}: empty input"
-            );
-            if binary_text(text) {
-                bail!("embed batch item {i}: binary content: content appears to be binary");
-            }
+        if binary_text(text) {
+            bail!("embed batch item {i}: binary content: content appears to be binary");
         }
-        // Go's pinned tokenizer frames with [CLS]=2 and [SEP]=3 before taking 256 IDs.
-        search_model::ordered_batch(texts, |text| {
-            let vector = self.0.encode_wordpiece_framed(text, 2, 3, 256)?;
-            ensure!(
-                vector.iter().all(|value| value.is_finite()),
-                "model produced nonfinite values"
-            );
-            Ok(vector)
-        })
     }
+    Ok(())
 }
 
 fn binary_text(text: &str) -> bool {

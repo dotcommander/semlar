@@ -1,9 +1,8 @@
 //! Atomic PostgreSQL index generations. Search synchronization joins the refresh transaction.
 use crate::{
-    CODE_MODEL, MODEL, SearchModel,
+    SearchModel,
     models::{
-        BasePassage, CallRelationship, CodePassage, IndexMetadata, RetiredCitation, SourceFile,
-        SourceRoot,
+        BasePassage, CodePassage, IndexMetadata, RetiredCitation, SourceFile, SourceRoot,
     },
     passages,
 };
@@ -109,11 +108,7 @@ async fn stored_passages(table: &str, path: &str) -> Result<Vec<StoredPassage>> 
 }
 
 pub fn passage_table(model: &str) -> Result<&'static str> {
-    match model {
-        MODEL => Ok("base_passages"),
-        CODE_MODEL => Ok("code_passages"),
-        _ => crate::fail!("unsupported search model {model:?}"),
-    }
+    Ok(crate::IndexedModel::parse(model)?.table())
 }
 
 /// SQL may contain only framework-owned identifiers. Bind all external values.
@@ -526,12 +521,6 @@ pub async fn forget(name: &str, root: &Path) -> Result<ForgetStats> {
                     stats.passages += 1;
                 }
             }
-            // Also clear any stale edge rows for this root before unregistering it.
-            CallRelationship::query()
-                .filter(CallRelationship::model.eq(name))
-                .filter(CallRelationship::root.eq(&resolved))
-                .delete()
-                .await?;
             stats.files = SourceFile::query()
                 .filter(SourceFile::model.eq(name))
                 .filter(SourceFile::root.eq(&resolved))
@@ -773,7 +762,7 @@ async fn refresh_root(
             continue;
         }
         let (extracted, structure) =
-            passages::extract_for_index(entry.path(), &text, &|text| model.tokens(text))
+            passages::extract_for_index(entry.path(), &text, &|text| model.passage_tokens(text))
                 .with_context(|| format!("extracting passages from {path}"))?;
         let source_sha256 = source_sha256(text.as_bytes());
         SourceFile::upsert(
@@ -801,16 +790,6 @@ async fn refresh_root(
                     .or_default()
                     .push_back(stored.id);
             }
-        }
-        // Re-extraction can change call ownership even when a declaration's
-        // excerpt stays identical. Replace edges for every passage in the file.
-        let old_ids: Vec<_> = old.iter().map(|stored| stored.id).collect();
-        if !old_ids.is_empty() {
-            CallRelationship::query()
-                .filter(CallRelationship::model.eq(name))
-                .filter(CallRelationship::passage_id.is_in(old_ids))
-                .delete()
-                .await?;
         }
         let mut retained = BTreeSet::new();
         let mut pending = Vec::new();
@@ -883,23 +862,6 @@ async fn refresh_root(
                 id
             };
             retained.insert(id);
-            for call in passage.calls {
-                CallRelationship::upsert(
-                    [row!(CallRelationship {
-                        model: name,
-                        passage_id: id,
-                        root,
-                        name: call
-                    })],
-                    (
-                        CallRelationship::model,
-                        CallRelationship::passage_id,
-                        CallRelationship::name,
-                    ),
-                    [CallRelationship::root],
-                )
-                .await?;
-            }
             stats.passages += 1;
         }
         for row in old {
@@ -915,10 +877,9 @@ async fn refresh_root(
         // Search's database engine stores every generated vector before commit.
         for batch in pending.chunks(100) {
             let ids: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
-            if name == MODEL {
-                search::sync(BasePassage::query().filter(BasePassage::id.is_in(ids))).await?;
-            } else {
-                search::sync(CodePassage::query().filter(CodePassage::id.is_in(ids))).await?;
+            match crate::IndexedModel::parse(name)? {
+                crate::IndexedModel::Base => search::sync(BasePassage::query().filter(BasePassage::id.is_in(ids))).await?,
+                crate::IndexedModel::Code => search::sync(CodePassage::query().filter(CodePassage::id.is_in(ids))).await?,
             }
             // Preserve first-writer order for duplicate cache keys. Copy the
             // vectors inside PostgreSQL, in the transaction that synchronized them.
@@ -1085,11 +1046,6 @@ async fn retire(model: &str, table: &str, stored: &StoredPassage) -> Result<()> 
         [RetiredCitation::handle],
     )
     .await?;
-    CallRelationship::query()
-        .filter(CallRelationship::model.eq(model))
-        .filter(CallRelationship::passage_id.eq(id))
-        .delete()
-        .await?;
     query(format!("DELETE FROM {table} WHERE id=$1"))?
         .bind(id)
         .delete()

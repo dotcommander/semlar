@@ -1,88 +1,128 @@
 # Set up Semlar
 
+<p>
+  <a href="../README.md">Home</a> ·
+  <strong>Setup</strong> ·
+  <a href="commands.md">Commands</a> ·
+  <a href="http.md">HTTP API</a> ·
+  <a href="services.md">Services</a> ·
+  <a href="../BENCHMARK.md">Benchmarks</a>
+</p>
+
+## Pick your setup tier
+
+| Tier | What you get | Time | Steps needed |
+| :--- | :--- | :---: | :--- |
+| **1. CLI only** | Offline `semlar ask`, `semlar find`, and patch citations (`semlar review`) | 10 sec | [Install](#install-with-homebrew) |
+| **2. Local embedding server** | `/api/embed`, `/v1/embeddings`, `/api/rank`, `/api/chunk` on port `8787` | 1 min | Install + [Model](#prepare-the-model) + [Serve](#start-the-embedding-server) |
+| **3. Full index & citations** | Hybrid search, `sem1-` handles, `impact`, `outline`, `trace --call`, `watch` | 2 min | Tier 2 + [PostgreSQL](#create-the-database) |
+
+---
+
 ## Install with Homebrew
 
-On Apple Silicon macOS, Homebrew builds Semlar from source:
+On Apple Silicon macOS:
 
 ```sh
 brew install dotcommander/tap/semlar
 semlar --version
 ```
 
+<a id="build-from-source"></a>
+
 ## Build from source
 
-From the Semlar checkout, build with Rust 1.99 or later, Cargo, and a C/C++ toolchain.
+Requires Rust 1.99+, Cargo, and a C/C++ toolchain on Apple Silicon macOS:
 
 ```sh
 cargo install --locked --path . --bin semlar
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 ```
 
-The optional standalone review helper has a separate source install.
+One binary—`semlar`—includes everything: offline search, embedding server, indexing, citations, and patch review (`semlar review` + `semlar get --patch`).
 
-```sh
-cargo install --locked --path . --bin semlar-review
-```
-
-The main `semlar` binary also includes `semlar review-context` and `semlar get --patch`. [Review commands](commands.md)
+---
 
 ## Prepare the model
 
-[Install the CLI](../README.md#install-semlar). Run the native model installer from any directory. It downloads and verifies the pinned assets.
+Download and SHA-256-verify the default CPU embedding model (`potion-base-32M`):
 
 ```sh
 semlar model install
 ```
 
-The installer verifies the files against pinned checksums and prints the installed directory. To use files you already have, pass `--source /path/to/assets`. From the checkout, `./scripts/setup-model` runs the same installer.
+Already have the asset files locally? Pass `--source /path/to/assets`. Want them stored somewhere specific? Pass `--directory /path/to/dir`. From a Semlar checkout, `./scripts/setup-model` runs the same installer.
 
-For a custom installation location, pass a dedicated model directory with `--directory`. Repairs replace the complete directory atomically. If an existing directory contains unrelated files, the installer asks you to choose a dedicated destination. If unrelated files arrive during a repair, the installer keeps the displaced directory and prints its recovery path.
+---
 
 ## Start the embedding server
 
-Direct `semlar serve` defaults to `127.0.0.1:8000`. Run the following in your first terminal. To change the defaults, set `server_host` or `server_port` with `semlar config set`. Use `--host` and `--port` for a single invocation. The server also reads `SEMLAR_SERVER_HOST` and `SEMLAR_SERVER_PORT`, followed by the legacy `SERVER_HOST` and `SERVER_PORT` variables.
+Semlar serves on **`127.0.0.1:8787`** by default:
 
 ```sh
 semlar serve --preload
 ```
 
-In a second terminal, check that the server answers on the same port.
+In a second terminal, confirm it is ready:
 
 ```sh
-curl -fsS http://127.0.0.1:8000/ready
+curl -fsS http://127.0.0.1:8787/ready
 ```
 
-`GET /health` checks liveness and reports the default encoder load state. `GET /ready` loads the default model and returns 503 if its assets need repair. `--preload` loads before accepting traffic and exits nonzero if loading fails.
+- `GET /health` checks process liveness without loading weights.
+- `GET /ready` loads the default model and returns `200` (or `503` if assets need repair).
+- `--preload` loads weights *before* opening port `8787` and exits non-zero if loading fails.
+- Override host/port once with `--host`/`--port`, or persistently with `semlar config set server_port PORT`.
 
-Send embedding requests to `http://127.0.0.1:8000/api/embed`. [Example request body](http.md#use-embeddings-in-an-app)
+For `launchd`, `systemd`, or Docker Compose templates, see [Services](services.md).
 
-## Use the retrieval model for app embeddings
+---
 
-To match English queries to documents, install the retrieval-tuned model. On a server that also serves indexed search, keep the base or code model as the server default and send `"model":"potion-retrieval-32M"` on embedding requests. For an embedding-only server, you can make retrieval the default.
+<a id="choose-an-indexed-model"></a>
+
+## Choose a model
+
+Every Semlar model is 100% self-contained on CPU via static Model2Vec embeddings—no external inference daemon required.
+
+| Model ID | Width | Indexed search? | Best for |
+| :--- | ---: | :---: | :--- |
+| `potion-base-32M` | 512 | Yes | **Default.** Fast mixed code + docs search and app embeddings |
+| `potion-code-16M-v2` | 256 | Yes | Lightweight code-focused search index |
+| `potion-retrieval-32M` | 512 | No (API only) | App retrieval via `/api/embed`, `/v1/embeddings`, `/api/rank`, `/api/chunk` |
+| Custom (`model register`) | Varies | No (API only) | Any local Model2Vec assets with optional `--query-prefix` / `--document-prefix` |
+
+> [!TIP]
+> Each indexed model owns its own tables in PostgreSQL (`base_passages` and `code_passages`). You can index the same repo under both `potion-base-32M` and `potion-code-16M-v2` and compare their results side by side.
+
+**Install and use the code model:**
+
+```sh
+semlar model install --model potion-code-16M-v2
+export SEMLAR_MODEL=potion-code-16M-v2
+semlar index "$PWD"
+```
+
+**Install the retrieval model for app embeddings:**
 
 ```sh
 semlar model install --model potion-retrieval-32M
-SEMLAR_MODEL=potion-retrieval-32M semlar serve
+SEMLAR_MODEL=potion-retrieval-32M semlar serve --preload
 ```
 
-`GET /health` identifies the selected model. `POST /api/embed` returns 512-dimensional vectors as JSON or packed float32. Embed documents and queries with the same model. If you switch from the base model, regenerate stored vectors even though their dimensions match. Repo indexing and search use the base or code model. [Compare latency and retrieval quality](../BENCHMARK.md#fast-embeddings-for-local-apps)
-
-## Register local Model2Vec assets
+**Register your own local Model2Vec assets:**
 
 ```sh
 semlar model register local-model --source /path/to/model \
   --query-prefix 'query: ' --document-prefix 'passage: '
 ```
 
-Registration validates the assets and records their dimensions, token limit and identity. Use the original spelling when replacing a registration. IDs that differ only in ASCII case conflict. Replacement reclaims the previous managed assets once no registration references them. Use the registered ID in embedding and chunk requests, or set `SEMLAR_MODEL` for an embedding-only server. Built-in model IDs and the OpenAI alias are reserved. Native embedding requests choose query or document role. OpenAI embeddings use the document role. [API details and truncation reporting](http.md)
+---
 
-## Run as a service
+<a id="create-the-database"></a>
 
-The launchd, systemd, and Docker templates configure port `8787`. Follow the service instructions for startup, readiness, persistent model storage, logs, and shutdown. [Managed services](services.md)
+## Create the database (PostgreSQL + `pgvector`)
 
-## Create the database
-
-These commands assume a local PostgreSQL server that uses your login name.
+### Option A — Local PostgreSQL
 
 ```sh
 createdb semlar
@@ -90,26 +130,9 @@ semlar config set database_url "postgresql://localhost/semlar"
 semlar migrate --force
 ```
 
-For another server, set the host and role in the configured `database_url`. The role needs permission to create tables. If it cannot enable pgvector, ask the database owner to run `CREATE EXTENSION vector;` in the Semlar database before migration. The configured URL persists when you open a new shell.
+If your role cannot enable `pgvector`, ask a database owner to run `CREATE EXTENSION vector;` in `semlar` first.
 
-## Search a whole project
-
-After you create the database, run these commands from the project you want to search.
-
-```sh
-semlar model install
-semlar index .
-```
-
-From anywhere inside the indexed checkout, run `semlar search 'How are failed jobs retried?'`. The command printed by `index` includes an explicit root and also works from other directories. The result includes a source passage, its path and line numbers, and a citation beginning with `sem1-`. Copy the full citation from your result and use it in place of `HANDLE` to reopen that passage.
-
-```sh
-semlar get HANDLE
-```
-
-## Use Docker for the index
-
-With Docker running, create a PostgreSQL server with pgvector. The named volume stores the index and the port binds to loopback.
+### Option B — Quick container (PostgreSQL 17 + `pgvector`)
 
 ```sh
 docker run -d --name semlar-postgres \
@@ -118,7 +141,7 @@ docker run -d --name semlar-postgres \
   pgvector/pgvector:0.8.7-pg17
 ```
 
-Wait until `docker exec semlar-postgres pg_isready -h 127.0.0.1 -U semlar -d semlar` succeeds, then run these commands from your checkout.
+Wait until `docker exec semlar-postgres pg_isready -h 127.0.0.1 -U semlar -d semlar` passes, then:
 
 ```sh
 semlar config set database_url postgresql://semlar:semlar@127.0.0.1:55432/semlar
@@ -129,58 +152,57 @@ semlar index .
 semlar ask 'When do retries stop?'
 ```
 
-The user configuration persists across shells. Semlar ignores checkout-local `.env` files. Exported Semlar variables take precedence over legacy variables such as `DATABASE_URL`. Both override the user configuration. In a fresh shell, return to the checkout and run `semlar ask` again. Restart the container with `docker start semlar-postgres`.
+### Option C — Unix socket (for sandboxed agents)
 
-## Upgrade a running search service
-
-For a 0.3.0 index, back up the database and run the 0.4.0 CLI against the existing `DATABASE_URL` with `semlar migrate --force`. This preserves the indexed passages. Start the updated service with the same database URL and indexed model. On macOS, launchd reads the job’s environment from its plist. Reload the job after changing it.
-
-Refresh each existing root under its indexed model to populate the generation, source digests and byte offsets. Note collections now respect ignore rules on their next refresh. To retain intentionally ignored records in an existing collection, use `semlar index --include-ignored /path/to/records` for that refresh. For new note collections use `semlar index --notes-only /path/to/records`. Readers continue to see the previous committed generation until the refresh succeeds.
-
-Check the running service with `GET /health` and `POST /api/status` for a known root. Confirm its generation and counts against `semlar status --root /path/to/records --json`, then query that same root. For clients using multiple encoders, check the model and identity returned by each embedding request. [HTTP examples](http.md)
-
-## Use the code model
-
-Start with the default model for a general collection. Try the code model when most questions concern implementation and you have a few representative queries to compare. Index the same checkout with both models and see which brings the passages you need closer to the top. The default model, `potion-base-32M`, returns 512-dimensional vectors. To try the 256-dimensional code model, prepare it and index the same roots under its name.
-
-```sh
-semlar model install --model potion-code-16M-v2
-export SEMLAR_MODEL=potion-code-16M-v2
-semlar index "$PWD"
-```
-
-Keep that model selected when searching or opening its citations. Each model has a separate index in the same database. Assets live under `${XDG_DATA_HOME:-$HOME/.local/share}/sem-rs/models/<model>`. Use `SEMLAR_MODEL_DIR` to point at a prepared model elsewhere.
-
-## Rebuild an index from 0.1
-
-Keep your 0.1 binary and SQLite database to resolve old citations. Follow the setup above to create a fresh PostgreSQL database, then index the same source roots once for each model you use. Use the new handles for subsequent queries. The 0.2 executable is `semlar`.
-
-For an existing 0.2 PostgreSQL database, run `semlar migrate --force` between refreshes. The migrations preserve handles and reuse existing embeddings. Allow disk space for the term indexes and rewritten rows. PostgreSQL locks the passage tables during the upgrade.
-
-## Persistent configuration and agent shells
-
-Settings live in `${XDG_CONFIG_HOME:-$HOME/.config}/semlar/config.toml`. Set `SEMLAR_CONFIG` to use another file. The file is written atomically with user-only permissions. Inspect effective values and their sources with `semlar config show --json`. Database credentials are masked.
-
-```sh
-semlar config set database_url postgresql://localhost/semlar
-semlar config set default_scope nearest
-semlar config show --json
-semlar config unset model_dir
-```
-
-Supported keys are `database_url`, `model`, `model_dir`, `server_host`, `server_port`, and `default_scope`. Explicit command flags take precedence, followed by exported `SEMLAR_*` variables, exported legacy `DATABASE_URL`, `SERVER_HOST`, and `SERVER_PORT`, user configuration, and defaults. Semlar ignores `.env` files in the current checkout. Move any Semlar settings previously stored there into the user configuration using `semlar config set`.
-
-For agent sandboxes that restrict TCP loopback, configure PostgreSQL's Unix-domain socket directory.
+If an agent sandbox blocks TCP loopback, point at PostgreSQL's socket directory:
 
 ```sh
 semlar config set database_url 'postgresql:///semlar?host=/tmp/pgsock'
 ```
 
-`find` searches local files offline, without PostgreSQL or model assets. `review` reads a patch locally and preserves patch output when optional database enrichment fails. Omit `--refresh` for that workflow.
+---
+
+## Persistent configuration
+
+Settings live in `${XDG_CONFIG_HOME:-$HOME/.config}/semlar/config.toml` (written atomically with user-only permissions). Override the file location with `SEMLAR_CONFIG`.
 
 ```sh
-semlar find ordered_batch --json --limit 3 --dir src --explain
-git diff | semlar review --json
+semlar config set database_url postgresql://localhost/semlar
+semlar config set server_port 8787
+semlar config set default_scope nearest
+semlar config show          # credentials are masked
+semlar config unset model_dir
 ```
 
-Search, context, refs, and trace infer the nearest registered checkout in interactive and batch use. Scripts that need the complete corpus can pass `--all-roots`, export `SEMLAR_SCOPE=all`, or persist `semlar config set default_scope all`.
+**Precedence (highest wins):**
+
+1. Explicit CLI flags (`--port`, `--root`, `--all-roots`)
+2. Exported `SEMLAR_*` environment variables
+3. Exported legacy variables (`DATABASE_URL`, `SERVER_HOST`, `SERVER_PORT`)
+4. User config file (`config.toml`)
+5. Built-in defaults (`server_host = 127.0.0.1`, `server_port = 8787`, `model = potion-base-32M`, `default_scope = nearest`)
+
+> [!NOTE]
+> Semlar intentionally **ignores** checkout-local `.env` files so jumping between repos never silently switches your database or model.
+
+---
+
+<details>
+<summary>Upgrading an existing index</summary>
+
+Back up your database, then run:
+
+```sh
+semlar migrate --force
+semlar index
+```
+
+Recent migrations retired the legacy `passage_calls` and `gemma_passages` tables safely with `IF EXISTS`. Running `semlar index` with no arguments refreshes every registered root to the current chunker version (`passages-v6`) so exact lookups (`trace --call`, `impact`, `outline`, `review`) use `call_occurrences`.
+
+Check health with:
+
+```sh
+semlar status --root /path/to/repo --json
+```
+
+</details>

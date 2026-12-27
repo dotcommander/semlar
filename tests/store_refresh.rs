@@ -134,7 +134,7 @@ fn failed_refresh_rolls_back_passages_embeddings_files_and_history() -> Result<(
     let files = snapshot("files", "path")?;
     let history = snapshot("passage_history", "sequence")?;
     let cache = snapshot("embeddings", "cache_key")?;
-    let calls = snapshot("passage_calls", "id")?;
+    let calls = snapshot("call_occurrences", "id")?;
     let metadata = snapshot("meta", "id")?;
     let roots = snapshot("roots", "id")?;
     // This trigger runs after refresh has retired old passages and synchronized
@@ -152,7 +152,7 @@ fn failed_refresh_rolls_back_passages_embeddings_files_and_history() -> Result<(
     assert_eq!(files, snapshot("files", "path")?);
     assert_eq!(history, snapshot("passage_history", "sequence")?);
     assert_eq!(cache, snapshot("embeddings", "cache_key")?);
-    assert_eq!(calls, snapshot("passage_calls", "id")?);
+    assert_eq!(calls, snapshot("call_occurrences", "id")?);
     assert_eq!(metadata, snapshot("meta", "id")?);
     assert_eq!(roots, snapshot("roots", "id")?);
     assert_eq!(
@@ -308,7 +308,7 @@ fn forget_removes_offline_root_and_unblocks_rebuild_without_changing_other_evide
     );
     assert_eq!(fixture.sql("SELECT count(*) FROM base_passages")?, "1");
     assert_eq!(
-        fixture.sql("SELECT count(*) FROM passage_calls WHERE model='potion-base-32M'")?,
+        fixture.sql("SELECT count(*) FROM call_occurrences WHERE model='potion-base-32M'")?,
         "0"
     );
     assert_eq!(
@@ -411,7 +411,7 @@ fn failed_forget_rolls_back_registration_passages_calls_and_retired_citations() 
         snapshot("roots", "id")?,
         snapshot("files", "id")?,
         snapshot("base_passages", "id")?,
-        snapshot("passage_calls", "id")?,
+        snapshot("call_occurrences", "id")?,
         snapshot("passage_history", "sequence")?,
         snapshot("embeddings", "cache_key")?,
     ];
@@ -425,7 +425,7 @@ fn failed_forget_rolls_back_registration_passages_calls_and_retired_citations() 
             snapshot("roots", "id")?,
             snapshot("files", "id")?,
             snapshot("base_passages", "id")?,
-            snapshot("passage_calls", "id")?,
+            snapshot("call_occurrences", "id")?,
             snapshot("passage_history", "sequence")?,
             snapshot("embeddings", "cache_key")?,
         ]

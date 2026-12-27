@@ -1,6 +1,5 @@
 //! Build cited review context from a unified diff without applying it.
 use crate::{
-    SearchModel,
     evidence::{self, Evidence},
     store,
 };
@@ -15,23 +14,6 @@ use std::{
     sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
 };
-
-#[derive(Debug, Serialize)]
-pub struct ReviewResult {
-    pub context: String,
-    pub sources: Vec<ReviewSource>,
-    pub status: &'static str,
-    pub hunks: Vec<HunkCoverage>,
-    pub patch_sources: Vec<PatchEvidence>,
-    pub unmatched_hunks: Vec<UnmatchedHunk>,
-    pub used_tokens: usize,
-    pub tokenizer: Option<String>,
-    pub budget: usize,
-    pub omitted_sources: usize,
-    /// True when optional lookup stopped before all candidates were inspected.
-    pub omitted_sources_is_lower_bound: bool,
-    pub optional_rows_inspected: usize,
-}
 
 #[derive(Debug, Serialize)]
 pub struct ReviewSource {
@@ -211,63 +193,9 @@ struct Candidate {
     reasons: BTreeSet<Arc<str>>,
 }
 
-/// Resolve only one indexed root, validate new-side content, then select enclosing
-/// declarations, direct-calling tests and lexical mentions. No patch, model
-/// download, working-file mutation or index refresh occurs.
-pub async fn review_context(
-    patch: &str,
-    root: Option<&Path>,
-    budget: usize,
-    model: &SearchModel,
-) -> laravel::Result<ReviewResult> {
-    let count_tokens = |text: &str| model.tokens(text);
-    let independent = |text: &str| model.independent_section(text);
-    let count = Counter {
-        count: &count_tokens,
-        independent: &independent,
-        bytes: false,
-        independent_context: AtomicBool::new(true),
-    };
-    let hunks = parse(patch)?;
-    let mut selected = render_patch(patch, &hunks, None, budget, &count)?;
-    let indexed = enrich(
-        &hunks,
-        &mut selected,
-        root,
-        budget,
-        model.name(),
-        "token",
-        &count,
-    )
-    .await?;
-    let status = if indexed.hunks.iter().all(|h| h.status == "complete") {
-        "complete"
-    } else if indexed.hunks.iter().all(|h| h.status == "unmatched") {
-        "unmatched"
-    } else {
-        "partial"
-    };
-    Ok(ReviewResult {
-        context: selected.context,
-        sources: indexed.sources,
-        status,
-        hunks: indexed.hunks,
-        patch_sources: selected.sources,
-        unmatched_hunks: indexed.unmatched_hunks,
-        used_tokens: indexed.used_tokens,
-        tokenizer: Some(format!("{}/wordpiece", model.name())),
-        budget,
-        omitted_sources: indexed.omitted_sources,
-        omitted_sources_is_lower_bound: indexed.omitted_sources_is_lower_bound,
-        optional_rows_inspected: indexed.optional_rows_inspected,
-    })
-}
-
 pub(super) struct IndexedReview {
     pub(super) sources: Vec<ReviewSource>,
     pub(super) hunks: Vec<HunkCoverage>,
-    unmatched_hunks: Vec<UnmatchedHunk>,
-    used_tokens: usize,
     pub(super) omitted_sources: usize,
     pub(super) omitted_sources_is_lower_bound: bool,
     pub(super) optional_rows_inspected: usize,
@@ -515,6 +443,9 @@ pub(super) async fn enrich(
         }
     }
     drop(current_file);
+    if let Some(root) = selected_root {
+        store::ensure_exact_index(&mut tx, model_name, Some(root)).await?;
+    }
     let mut sources = Vec::new();
     'optional: for priority in [Priority::Caller, Priority::Test, Priority::Mention] {
         for (root, path, symbol, declaration) in &targets {
@@ -719,8 +650,6 @@ pub(super) async fn enrich(
     Ok(IndexedReview {
         sources,
         hunks: coverage,
-        unmatched_hunks: unmatched,
-        used_tokens,
         omitted_sources,
         omitted_sources_is_lower_bound: lookup_stopped,
         optional_rows_inspected: inspected,

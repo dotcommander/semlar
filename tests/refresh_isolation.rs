@@ -118,7 +118,7 @@ fn root_evidence(fixture: &Fixture, root: &Path) -> Result<Vec<String>> {
         ("roots", "id", format!("WHERE path='{path}'")),
         ("files", "id", format!("WHERE root='{path}'")),
         ("base_passages", "id", format!("WHERE root='{path}'")),
-        ("passage_calls", "id", format!("WHERE root='{path}'")),
+        ("call_occurrences", "id", format!("WHERE root='{path}'")),
         (
             "passage_history",
             "sequence",
@@ -137,7 +137,7 @@ fn reject_middle_generation(fixture: &Fixture) -> Result<()> {
              IF NEW.path LIKE '%/b-middle' THEN
                  IF NOT EXISTS (SELECT 1 FROM base_passages WHERE root=NEW.path AND symbol='b_middle_new' AND embedding IS NOT NULL)
                     OR NOT EXISTS (SELECT 1 FROM passage_history WHERE root=NEW.path)
-                    OR NOT EXISTS (SELECT 1 FROM passage_calls WHERE root=NEW.path AND name='replacement')
+                    OR NOT EXISTS (SELECT 1 FROM call_occurrences WHERE root=NEW.path AND name='replacement')
                  THEN RAISE EXCEPTION 'fixture did not reach completed middle-root writes'; END IF;
                  RAISE EXCEPTION 'fixture late middle-root failure';
              END IF;
@@ -211,7 +211,7 @@ fn failed_chunk_version_rebuild_preserves_every_generation_and_model_metadata() 
         ("roots", "id"),
         ("files", "id"),
         ("base_passages", "id"),
-        ("passage_calls", "id"),
+        ("call_occurrences", "id"),
         ("passage_history", "sequence"),
         ("embeddings", "cache_key"),
         ("meta", "id"),

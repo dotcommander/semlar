@@ -35,7 +35,6 @@ Usage: semlar [COMMAND] [OPTIONS]
   Then run the same question again.
 
 {heading}Search with a regex{heading:#}
-  Requires ripgrep. On macOS, run brew install ripgrep.
   semlar find 'retry|backoff'
 
 {heading}Get embeddings for an app{heading:#}

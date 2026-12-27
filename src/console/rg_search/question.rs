@@ -4,33 +4,6 @@ use anyhow::{Result, ensure};
 use rust_stemmers::{Algorithm, Stemmer};
 use std::collections::{BTreeMap, BTreeSet};
 
-const RETRY: &[&str] = &[
-    "retry",
-    "retries",
-    "retried",
-    "retrying",
-    "attempt",
-    "attempts",
-    "attempted",
-    "attempting",
-    "backoff",
-];
-const TERMINATION: &[&str] = &[
-    "stop",
-    "stops",
-    "stopped",
-    "stopping",
-    "limit",
-    "limits",
-    "limited",
-    "break",
-    "breaks",
-    "max",
-    "maximum",
-    "terminate",
-    "termination",
-];
-
 pub(in crate::console) struct Query {
     concepts: Vec<BTreeSet<String>>,
     candidates: BTreeSet<String>,
@@ -48,24 +21,8 @@ impl Query {
             .filter(|word| !STOP_WORDS.contains(word))
         {
             let stem = stemmer.stem(word).into_owned();
-            let vocabulary = [RETRY, TERMINATION]
-                .into_iter()
-                .find(|vocabulary| vocabulary.iter().any(|term| stemmer.stem(term) == stem));
-            let alternatives: BTreeSet<String> = vocabulary.map_or_else(
-                || BTreeSet::from([stem.clone()]),
-                |terms| {
-                    terms
-                        .iter()
-                        .map(|term| stemmer.stem(term).into_owned())
-                        .collect()
-                },
-            );
-            let key = vocabulary.map_or(stem.clone(), |terms| terms[0].to_owned());
-            concepts.insert(key, alternatives);
+            concepts.insert(stem.clone(), BTreeSet::from([stem.clone()]));
             candidates.insert(word.to_owned());
-            if let Some(terms) = vocabulary {
-                candidates.extend(terms.iter().map(|term| (*term).to_owned()));
-            }
             // Stems are literal substrings, covering common suffixes. Restore
             // English i/y and terminal e forms that stemming can remove.
             candidates.insert(stem.clone());

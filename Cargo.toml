@@ -1,6 +1,6 @@
 [package]
 name = "semlar"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Serve local text embeddings and retrieve cited passages from code and documents"
@@ -18,10 +18,6 @@ name = "app"
 name = "semlar"
 path = "src/main.rs"
 
-[[bin]]
-name = "semlar-review"
-path = "src/bin/semlar-review.rs"
-
 [dependencies]
 base64 = "0.23.1"
 blake3 = "1.8.9"
@@ -31,6 +27,7 @@ rayon = "1.12.0"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls-no-provider"] }
 laravel-rust = { path = "vendor/laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres", "search"] }
+laravel_core = { package = "laravel-rust-core", version = "=0.2.0", default-features = false }
 tree-sitter = "0.27.2"
 tree-sitter-rust = "0.24.2"
 tree-sitter-go = "0.25.0"

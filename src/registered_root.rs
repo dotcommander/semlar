@@ -60,11 +60,7 @@ pub(crate) async fn status_in(
             .to_owned()
     };
     let table = crate::store::passage_table(model)?;
-    let dimensions = if model == crate::MODEL {
-        512_i64
-    } else {
-        256_i64
-    };
+    let dimensions = crate::IndexedModel::parse(model)?.dimensions() as i64;
     let sql = format!(
         "SELECT path AS root,true AS registered,generation,model,model_identity,$3::bigint AS dimensions,chunker_version,notes_only,include_ignored,(SELECT count(*) FROM files WHERE model=$1 AND root=$2) AS files,(SELECT count(*) FROM {table} WHERE root=$2) AS passages FROM roots WHERE model=$1 AND path=$2"
     );

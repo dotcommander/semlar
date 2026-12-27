@@ -1,7 +1,7 @@
 //! Occurrence evidence is independent of passage chunking and lexical relationships.
 #[cfg(test)]
 use super::language;
-use super::{legacy_call_name, walk_named};
+use super::walk_named;
 #[cfg(test)]
 use anyhow::Result;
 use std::collections::BTreeSet;
@@ -15,7 +15,6 @@ use tree_sitter::Parser;
 pub(crate) struct Structure {
     pub declarations: Vec<DeclarationOccurrence>,
     pub calls: Vec<CallOccurrence>,
-    pub(super) legacy_calls: Vec<(usize, String)>,
 }
 
 #[derive(Debug)]
@@ -103,11 +102,6 @@ pub(super) fn from_tree(root: Node<'_>, source: &str) -> Structure {
                 end_byte,
                 declaration: enclosing.last().map(|&(_, ordinal)| ordinal),
             });
-        }
-        if let Some(name) = legacy_call_name(node, source) {
-            result
-                .legacy_calls
-                .push((node.start_byte(), name.to_owned()));
         }
         true
     });

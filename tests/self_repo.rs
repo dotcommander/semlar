@@ -32,5 +32,4 @@ fn covers(hit: &Value, path: &Path, line: u64) -> bool {
 // Keep the scenarios, questions and answer keys outside the searchable corpus.
 include!("self_repo/navigation.inc");
 include!("self_repo/stale_citation.inc");
-include!("self_repo/named_command.inc");
 include!("self_repo/patch_review.inc");

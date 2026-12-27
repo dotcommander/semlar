@@ -1,5 +1,18 @@
 # Release notes
 
+## 0.11.0
+
+- **Default port `8787`:** `semlar serve` now defaults to `127.0.0.1:8787` to match service manifests and avoid colliding with services on port `8000`.
+- **OpenAI `/v1/embeddings` `input_type`:** Pass `"input_type": "query"` or `"document"` (default) to select role encoding. Invalid values return HTTP `400` with `param: "input_type"`.
+- **Unified `semlar review`:** Removed the separate `semlar-review` binary and `semlar review-context` subcommand. Use `semlar review --require-index` (defaults to a `2000`-token budget) to fail non-zero unless index coverage is `"complete"`. `semlar get patch1-... --patch FILE` remains offline.
+- **In-process offline search:** `semlar find` and `semlar ask` now search supported files in-process using `ignore` + `regex::bytes` with no external `rg` binary required. Removed `--rg-json`, `--function-context` flags (bounded function context is automatic), and hardcoded retry/termination synonym tables.
+- **`call_occurrences` replaces `passage_calls`:** All syntactic call lookups (`impact`, `outline`, `review`, hybrid `related_passages`) now match `call_occurrences` against passage byte ranges, removing per-call upsert writes during indexing. Added `ensure_exact_index` guards and a cleanup migration dropping `passage_calls`.
+- **Self-contained CPU embeddings:** Removed `MlxEncoder`, `gemma_passages`, `benchmark-gemma2`/`frozen-benchmark` features, and `get-batch`. Added a cleanup migration dropping `gemma_passages` tables and triggers. Folded legacy `Embedder` into `SearchModel` with shared batch validation.
+- **Simpler hybrid ranking:** Removed the Semlar-specific `named_command` promotion pass (restoring the fast 20-candidate SQL window for first-page queries) and added `ensure!(` / `require!(` to diagnostic error-guard scoring under `--rerank`.
+- **Documentation:** Rewrote `README.md` and `docs/{setup,commands,http,services}.md` with task-first navigation tables, copy-paste examples, and updated defaults.
+
+**Upgrade from 0.10.1:** Run `semlar migrate --force` (drops legacy `passage_calls` and `gemma_passages` tables if present) and refresh existing roots with `semlar index` so exact call lookups use `call_occurrences`.
+
 ## 0.10.1
 
 - `semlar watch` retries failed scans and settings lookups without waiting for another edit. The delay starts at 250 ms and doubles up to 30 seconds.

@@ -1,4 +1,4 @@
-//! Rank a closed set of validated ripgrep blocks against the current worktree.
+//! Rank validated worktree blocks against the current checkout.
 mod find;
 mod function_context;
 mod lexical;
@@ -6,17 +6,13 @@ mod local;
 pub(super) mod question;
 pub(super) use find::find_question;
 
-use super::{QueryArgs, emit_json};
 use crate::store::source_files::FILE_BYTES;
-use crate::{Ranking, passages, services::Encoder, store};
-use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::{Deserialize, Serialize};
+use crate::{Ranking, services::Encoder, store};
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs::File,
-    io::{self, BufRead, BufReader, Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 const INPUT_BYTES: u64 = 8 << 20;
@@ -24,117 +20,11 @@ const SOURCE_BYTES: u64 = 64 << 20;
 const MAX_RECORDS: usize = 32_768;
 const MAX_BLOCKS: usize = 4096;
 
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum RgString {
-    Text { text: String },
-    Bytes { bytes: String },
-}
-
-impl RgString {
-    fn into_text(self) -> Result<String> {
-        match self {
-            Self::Text { text } => Ok(text),
-            Self::Bytes { bytes } => Ok(String::from_utf8(STANDARD.decode(bytes)?)?),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct Record {
-    path: RgString,
-    line_number: usize,
-    absolute_offset: usize,
-    lines: RgString,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum Event {
-    Begin,
-    End,
-    Summary,
-    Match { data: Record },
-    Context { data: Record },
-}
-
 struct Span {
     is_match: bool,
     line: usize,
     offset: usize,
     text: String,
-}
-
-type Supplied = BTreeMap<PathBuf, Vec<Span>>;
-
-#[derive(Default)]
-struct Events {
-    supplied: Supplied,
-    bytes: u64,
-    records: usize,
-}
-
-fn read_events(
-    reader: impl Read,
-    root: &Path,
-    root_argument: &Path,
-    producer_directory: &Path,
-    events: &mut Events,
-) -> Result<()> {
-    let mut input = BufReader::new(reader.take(INPUT_BYTES - events.bytes + 1));
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let size = input.read_line(&mut line)?;
-        if size == 0 {
-            break;
-        }
-        events.bytes += size as u64;
-        ensure!(events.bytes <= INPUT_BYTES, "ripgrep JSON exceeds 8 MiB");
-        events.records += 1;
-        ensure!(events.records <= MAX_RECORDS, "too many ripgrep events");
-        let event = serde_json::from_str(&line)
-            .with_context(|| format!("invalid ripgrep JSON at event {}", events.records))?;
-        let (record, is_match) = match event {
-            Event::Match { data } => (data, true),
-            Event::Context { data } => (data, false),
-            Event::Begin | Event::End | Event::Summary => continue,
-        };
-        let supplied_path = PathBuf::from(record.path.into_text()?);
-        let path = if supplied_path.is_absolute() {
-            supplied_path
-        } else {
-            std::path::absolute(producer_directory.join(supplied_path))?
-        };
-        let relative = path
-            .strip_prefix(root_argument)
-            .or_else(|_| path.strip_prefix(root))
-            .with_context(|| format!("ripgrep path outside root: {}", path.display()))?;
-        ensure!(
-            relative
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-                && passages::supported(relative),
-            "ineligible ripgrep path: {}",
-            path.display()
-        );
-        let text = record.lines.into_text()?;
-        ensure!(
-            record.line_number > 0 && !text.is_empty(),
-            "invalid ripgrep line range"
-        );
-        events
-            .supplied
-            .entry(root.join(relative))
-            .or_default()
-            .push(Span {
-                is_match,
-                line: record.line_number,
-                offset: record.absolute_offset,
-                text,
-            });
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -292,77 +182,6 @@ fn append_blocks(
     Ok(())
 }
 
-fn load_blocks(root: &Path, mut supplied: Supplied, function_context: bool) -> Result<Vec<Block>> {
-    let held = store::source_files::SourceRoot::open(root)?;
-    let mut blocks = Vec::new();
-    if supplied.is_empty() {
-        return Ok(blocks);
-    }
-    // Prune unrelated directories while keeping the indexer's ignore and symlink policy.
-    let selected: BTreeSet<PathBuf> = supplied.keys().cloned().collect();
-    let walker = store::source_walker(root, false, move |path| {
-        selected
-            .range(path.to_owned()..)
-            .next()
-            .is_some_and(|first| first.starts_with(path))
-    });
-    let mut remaining = SOURCE_BYTES;
-    let mut window_count = 0;
-    for entry in walker.build() {
-        let entry = entry?;
-        let path = entry.path();
-        let Some(spans) = supplied.remove(path) else {
-            continue;
-        };
-        let relative = path.strip_prefix(root)?;
-        let metadata = entry.metadata()?;
-        if !passages::admitted_size(path, metadata.len()) {
-            continue;
-        }
-        ensure!(
-            metadata.is_file(),
-            "expected a regular file: {}",
-            path.display()
-        );
-        #[cfg(unix)]
-        let inode = entry.ino();
-        #[cfg(not(unix))]
-        let inode = None;
-        let limit = remaining.min(FILE_BYTES);
-        ensure!(
-            metadata.len() <= limit,
-            "ripgrep source exceeds byte budget: {}",
-            path.display()
-        );
-        let bytes = held
-            .read_limited(relative, &metadata, inode, limit)
-            .with_context(|| format!("reading {}", path.display()))?;
-        if !passages::admitted_size(path, bytes.len() as u64) {
-            continue;
-        }
-        remaining -= bytes.len() as u64;
-        let source = std::str::from_utf8(&bytes).context("ripgrep source must be UTF-8")?;
-        ensure!(
-            !bytes.contains(&0),
-            "binary ripgrep source: {}",
-            path.display()
-        );
-        append_blocks(
-            relative,
-            source,
-            spans,
-            function_context,
-            &mut window_count,
-            &mut blocks,
-        )?;
-    }
-    if let Some(path) = supplied.keys().next() {
-        bail!("ripgrep source missing or excluded: {}", path.display());
-    }
-    held.verify_path(root)?;
-    Ok(blocks)
-}
-
 async fn rank(
     blocks: &mut [Block],
     query: &str,
@@ -379,7 +198,21 @@ async fn rank(
     } else {
         Some(laravel::resolve::<Encoder>().await?.load().await?)
     };
-    let query_vector = model.as_ref().map(|model| model.embed(query)).transpose()?;
+    let query_vector = if let Some(model) = model.clone() {
+        let input = [query.to_owned()];
+        let encoded =
+            tokio::task::spawn_blocking(move || model.encode_batch(&input, crate::Role::Query))
+                .await??;
+        Some(
+            encoded
+                .vectors
+                .into_iter()
+                .next()
+                .context("missing query vector")?,
+        )
+    } else {
+        None
+    };
     let context_query = (mode != Ranking::Semantic && blocks[0].matched_lines.is_some())
         .then(|| lexical::Query::new(&query_words));
     for batch in blocks.chunks_mut(128) {
@@ -387,10 +220,15 @@ async fn rank(
             .iter()
             .map(|b| format!("{}\n{}", b.path.display(), b.text))
             .collect();
-        let vectors = model
-            .as_ref()
-            .map(|model| model.embed_batch(&inputs))
-            .transpose()?;
+        let (inputs, vectors) = if let Some(model) = model.clone() {
+            tokio::task::spawn_blocking(move || {
+                let vectors = model.embed_batch(&inputs)?;
+                Ok::<_, anyhow::Error>((inputs, Some(vectors)))
+            })
+            .await??
+        } else {
+            (inputs, None)
+        };
         for (i, (block, input)) in batch.iter_mut().zip(inputs).enumerate() {
             let lexical = (mode != Ranking::Semantic).then(|| {
                 if let Some(query) = &context_query {
@@ -423,83 +261,5 @@ async fn rank(
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.start_byte.cmp(&b.start_byte))
     });
-    Ok(())
-}
-
-pub(super) async fn run(
-    input: &Path,
-    query: &str,
-    args: &QueryArgs,
-    function_context: bool,
-    explain: bool,
-) -> laravel::Result<()> {
-    crate::require!(!query.trim().is_empty(), "provide a non-empty query");
-    crate::require!(
-        (1..=1000).contains(&args.limit),
-        "limit must be between 1 and 1000"
-    );
-    let argument = std::path::absolute(args.root.as_deref().unwrap_or("."))?;
-    let root = argument
-        .canonicalize()
-        .context("resolving ripgrep search root")?;
-    let producer_directory = std::env::current_dir()?;
-    let mut events = Events::default();
-    if input == Path::new("-") {
-        read_events(
-            io::stdin().lock(),
-            &root,
-            &argument,
-            &producer_directory,
-            &mut events,
-        )?
-    } else {
-        read_events(
-            File::open(input).with_context(|| format!("opening {}", input.display()))?,
-            &root,
-            &argument,
-            &producer_directory,
-            &mut events,
-        )?
-    }
-    let mut hits = load_blocks(&root, events.supplied, function_context)?;
-    rank(&mut hits, query, args.mode, explain).await?;
-    hits.truncate(args.limit);
-    if args.json {
-        emit_json(&serde_json::json!({"source": "worktree", "root": root, "hits": hits}))?;
-    } else {
-        let mut out = io::stdout().lock();
-        for hit in hits {
-            write!(
-                out,
-                "{}:{}-{} [worktree]",
-                hit.path.display(),
-                hit.start_line,
-                hit.end_line
-            )?;
-            if let Some(lines) = hit.matched_lines {
-                write!(out, "  matched ")?;
-                for (index, range) in lines.iter().enumerate() {
-                    if index > 0 {
-                        write!(out, ", ")?;
-                    }
-                    write!(out, "{}", range.start_line)?;
-                    if range.start_line != range.end_line {
-                        write!(out, "-{}", range.end_line)?;
-                    }
-                }
-            }
-            writeln!(out, "\n{}", hit.text.trim_end())?;
-            if let Some(scores) = hit.explanation {
-                write!(out, "  score {:.3}", hit.score)?;
-                if let Some(s) = scores.lexical {
-                    write!(out, "  lexical {s:.3}")?;
-                }
-                if let Some(s) = scores.semantic {
-                    write!(out, "  semantic {s:.3}")?;
-                }
-                writeln!(out)?;
-            }
-        }
-    }
     Ok(())
 }

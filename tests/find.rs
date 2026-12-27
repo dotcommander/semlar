@@ -49,19 +49,22 @@ fn question_selects_the_stopping_condition_with_its_context() -> Result<()> {
 }
 
 #[test]
-fn reports_invalid_regex_and_missing_rg_even_in_an_empty_checkout() -> Result<()> {
+fn reports_invalid_regex_and_works_without_rg_even_in_an_empty_checkout() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let invalid = find(dir.path()).arg("[").output()?;
     assert!(!invalid.status.success());
-    assert!(String::from_utf8(invalid.stderr)?.contains("regex"));
-    let missing = find(dir.path())
-        .arg("retry")
-        .env("PATH", dir.path())
+    let diagnostic = [invalid.stdout, invalid.stderr].concat();
+    assert!(String::from_utf8(diagnostic)?.contains("regex"));
+    fs::write(
+        dir.path().join("retry.rs"),
+        "fn retry_with_backoff() { backoff(); }\n",
+    )?;
+    let output = find(dir.path())
+        .arg("retry|backoff")
+        .env("PATH", "")
         .output()?;
-    assert!(!missing.status.success());
-    // The CLI framework can render application errors on stdout.
-    let diagnostic = [missing.stdout, missing.stderr].concat();
-    assert!(String::from_utf8(diagnostic)?.contains("install ripgrep"));
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8(output.stdout)?.contains("retry_with_backoff"));
     Ok(())
 }
 
@@ -87,7 +90,7 @@ fn question_only_covers_distinct_concepts_without_models_or_database() -> Result
     )?;
 
     let output = find(root)
-        .args(["--ask", "When do retries stop?"])
+        .args(["--ask", "When do attempts break?"])
         .output()?;
     assert!(output.status.success(), "{:?}", output);
     let text = String::from_utf8(output.stdout)?;

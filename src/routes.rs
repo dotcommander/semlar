@@ -55,7 +55,7 @@ async fn health(encoder: Inject<Encoder>) -> Json<Value> {
 }
 
 async fn ready(encoder: Inject<Encoder>) -> laravel::Result<Response> {
-    match encoder.load().await {
+    match encoder.ready().await {
         Ok(model) => Ok(Json(json!({
             "status": "ready", "model": model.name(), "dim": model.dimensions(),
             "load_state": "ready"

@@ -55,7 +55,7 @@ pub(crate) fn tokenizer(name: &str, directory: Option<&Path>) -> Result<tokenize
         "--budget requires the local tokenizer at {}. Run semlar model install --model {name} or set SEMLAR_MODEL_DIR", path.display()
     ))?;
     let bytes = if name == crate::MODEL {
-        crate::base_tokenizer_bytes(&bytes)?
+        crate::search_model::base_tokenizer_bytes(&bytes)?
     } else {
         bytes
     };
@@ -245,7 +245,7 @@ pub(crate) async fn review_with_question(
         refreshed,
         sources,
         budget,
-        tokenizer: tokenizer.map(|_| format!("{model_name}/wordpiece")),
+        tokenizer: tokenizer.map(|_| crate::search_model::tokenizer_name(model_name)),
         budget_unit: if tokenizer.is_some() {
             "tokens"
         } else {

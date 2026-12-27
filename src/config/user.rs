@@ -76,7 +76,7 @@ const KEYS: [(&str, &str, Option<&str>, Option<&str>); 6] = [
         "server_port",
         "SEMLAR_SERVER_PORT",
         Some("SERVER_PORT"),
-        Some("8000"),
+        Some("8787"),
     ),
     ("default_scope", "SEMLAR_SCOPE", None, Some("nearest")),
 ];

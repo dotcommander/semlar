@@ -6,11 +6,11 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn frozen_go_ids() {
-    let model = Embedder::load(&default_model_dir().unwrap()).unwrap();
+    let model = SearchModel::load(MODEL, &default_model_dir().unwrap()).unwrap();
     let cases: Vec<(String, Vec<u32>)> =
         serde_json::from_str(include_str!("../fixtures/go-token-ids.json")).unwrap();
     for (input, expected) in cases {
-        let actual = model.0.wordpiece_framed_ids(&input, 2, 3, 256).unwrap();
+        let actual = model.wordpiece_framed_ids(&input, 2, 3, 256).unwrap();
         assert_eq!(actual, expected, "{input:?}");
     }
 }
@@ -19,7 +19,7 @@ fn frozen_go_ids() {
 #[ignore = "requires the pinned model and SEM_TOKEN_ORACLE executable"]
 fn generated_go_ids() {
     let dir = default_model_dir().unwrap();
-    let model = Embedder::load(&dir).unwrap();
+    let model = SearchModel::load(MODEL, &dir).unwrap();
     // The oracle accepts the tokenizer path, then reads one JSON string and
     // writes one JSON array of token IDs per line.
     let executable = std::env::var_os("SEM_TOKEN_ORACLE").expect("set SEM_TOKEN_ORACLE");
@@ -85,7 +85,7 @@ fn generated_go_ids() {
         let mut line = String::new();
         assert!(io.1.read_line(&mut line).unwrap() > 0, "Go oracle exited");
         let expected: Vec<u32> = serde_json::from_str(&line).unwrap();
-        let actual = model.0.wordpiece_framed_ids(&text, 2, 3, 256).unwrap();
+        let actual = model.wordpiece_framed_ids(&text, 2, 3, 256).unwrap();
         prop_assert_eq!(actual, expected);
         Ok(())
     });

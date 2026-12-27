@@ -11,8 +11,8 @@ WITH target_symbols AS (
 ), callers AS (
     SELECT DISTINCT u.symbol AS target,p.path,p.symbol,p.declaration_line
     FROM unambiguous u
-    JOIN passage_calls c ON c.name=u.symbol AND c.root=$1 AND c.model=$3
-    JOIN {passages} p ON p.id=c.passage_id AND p.root=c.root
+    JOIN call_occurrences c ON c.name=u.symbol AND c.root=$1 AND c.model=$3
+    JOIN {passages} p ON p.root=c.root AND p.path=c.path AND p.start_byte < c.end_byte AND p.end_byte > c.start_byte
     WHERE p.kind='test' AND p.declaration_line>0
 ), ranked_tests AS (
     SELECT c.target,p.id,p.root,p.path,p.symbol,p.kind,p.signature,p.declaration_line,p.start_line,p.end_line,p.text,row_number() OVER (

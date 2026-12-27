@@ -1,18 +1,18 @@
 //! Find candidates in the current worktree and print the best lexical excerpt.
-use super::{Events, load_blocks, question, rank, read_events};
-use crate::{Ranking, passages, store};
-use anyhow::{Context, Result, bail};
+use super::{question, rank};
+use crate::Ranking;
+use anyhow::{Context, Result};
 use laravel::console::command;
+use regex::bytes::RegexBuilder;
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
-/// Find a source excerpt in this checkout using a question or ripgrep regex.
+/// Find a source excerpt in this checkout using a question or regular expression.
 #[command("find")]
 async fn find(
-    /// Ripgrep regular expression used to select matching lines.
+    /// Regular expression used to select matching lines.
     #[arg(required_unless_present = "ask")]
     pattern: Option<String>,
     /// Rank matching excerpts against this question.
@@ -106,82 +106,30 @@ async fn find(
     Ok(())
 }
 
-fn grep(root: &Path, pattern: &str, paths: &[PathBuf], events: &mut Events) -> Result<()> {
-    let mut command = Command::new("rg");
-    command
-        .current_dir(root)
-        .args(["--no-config", "--json", "-C", "2"]);
-    command.args(["-e", pattern]);
-    command.arg("--");
-    if paths.is_empty() {
-        // Validate the regex against empty stdin even when no files are eligible.
-        command.arg("-");
-    } else {
-        command.args(paths);
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("could not start rg; install ripgrep and make sure rg is on PATH")?;
-    let output = child.stdout.take().expect("piped ripgrep stdout");
-    let result = read_events(output, root, root, root, events);
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    result?;
-    match status.code() {
-        Some(0 | 1) => Ok(()),
-        _ => bail!("ripgrep failed ({status}); check the regex and file diagnostics above"),
-    }
-}
-
 fn candidates(
     root: &Path,
     pattern: Option<&str>,
     question: Option<&question::Query>,
     directory: Option<&Path>,
 ) -> Result<Vec<super::Block>> {
-    if pattern.is_none() {
-        return super::local::blocks(
-            root,
-            question.context("provide a pattern or question")?,
-            directory,
-        );
+    if let Some(pattern) = pattern {
+        let matcher = RegexBuilder::new(pattern)
+            .build()
+            .context("invalid regular expression")?;
+        return super::local::blocks(root, &matcher, 4096, directory);
     }
-    let pattern = pattern.expect("question-only candidates returned above");
-    let mut events = Events::default();
-    let mut paths = Vec::new();
-    let mut path_bytes = 0;
-    let selected = directory.map(Path::to_owned);
-    for entry in store::source_walker(root, false, move |path| {
-        selected
-            .as_ref()
-            .is_none_or(|directory| path.starts_with(directory) || directory.starts_with(path))
-    })
-    .build()
-    {
-        let entry = entry?;
-        if !entry.file_type().is_some_and(|kind| kind.is_file())
-            || !passages::supported(entry.path())
-            || !passages::admitted_size(entry.path(), entry.metadata()?.len())
-            || directory.is_some_and(|directory| !entry.path().starts_with(directory))
-        {
-            continue;
-        }
-        let path = entry.path().strip_prefix(root)?;
-        // Bound argv even in large checkouts. All batches share the JSON input limits.
-        path_bytes += path.as_os_str().len() + 1;
-        if path_bytes > 12_000 && !paths.is_empty() {
-            grep(root, pattern, &paths, &mut events)?;
-            paths.clear();
-            path_bytes = path.as_os_str().len() + 1;
-        }
-        paths.push(path.to_owned());
-    }
-    grep(root, pattern, &paths, &mut events)?;
-    load_blocks(root, events.supplied, true)
+    let query = question.context("provide a pattern or question")?;
+    let literals: Vec<_> = query.candidates().map(regex::escape).collect();
+    let matcher = RegexBuilder::new(&literals.join("|"))
+        .case_insensitive(true)
+        .build()?;
+    // Unicode simple case folding can match up to four bytes per character.
+    let overlap = query
+        .candidates()
+        .map(|term| term.chars().count() * 4)
+        .max()
+        .unwrap_or(0);
+    super::local::blocks(root, &matcher, overlap, directory)
 }
 
 fn rank_question(hits: &mut Vec<super::Block>, question: &question::Query, require_coverage: bool) {

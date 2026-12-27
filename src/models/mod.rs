@@ -87,15 +87,6 @@ pub struct IndexMetadata {
     pub value: String,
 }
 
-#[model(table = "passage_calls")]
-pub struct CallRelationship {
-    pub id: i64,
-    pub model: String,
-    pub passage_id: i64,
-    pub root: String,
-    pub name: String,
-}
-
 #[model(table = "passage_history")]
 pub struct RetiredCitation {
     #[key]

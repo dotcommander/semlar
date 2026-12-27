@@ -13,8 +13,8 @@ pub(crate) struct PassageEngine;
 
 fn passage_table(index: &Index) -> Result<&'static str> {
     match index.model {
-        "BasePassage" => Ok("base_passages"),
-        "CodePassage" => Ok("code_passages"),
+        "BasePassage" => Ok(crate::IndexedModel::Base.table()),
+        "CodePassage" => Ok(crate::IndexedModel::Code.table()),
         other => crate::fail!("unsupported searchable model {other}"),
     }
 }

@@ -294,16 +294,12 @@ async fn forget(
     Ok(())
 }
 
-/// Find cited passages in the index or rank matches from ripgrep.
+/// Find cited passages in the index.
 #[command(
     "search",
     after_help = "Examples:
   Search an indexed project
     semlar search 'How are retries handled?' --root .
-
-  Rank current Rust functions without an index or model
-    rg --json -t rust 'retry' . |
-      semlar search 'When do retries stop?' --rg-json - --function-context --mode lexical
 
   Run a file of questions against the index (one JSON result per line)
     semlar search --stdin --json < questions.txt"
@@ -315,12 +311,6 @@ async fn search(
     /// Read one query per line, returning one JSON result per query.
     #[arg(long, requires = "json")]
     stdin: bool,
-    /// Read matches from an rg --json file. Use - for a pipe. --root defaults to . in this mode.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["stdin", "kinds", "rerank", "dir", "all_roots", "strict_root", "refresh"])]
-    rg_json: Option<PathBuf>,
-    /// With --rg-json, show the enclosing function around a hit (up to 2,048 bytes of expansion).
-    #[arg(long, requires = "rg_json")]
-    function_context: bool,
     /// Show the ranking evidence for each hit.
     #[arg(long)]
     explain: bool,
@@ -329,17 +319,6 @@ async fn search(
     console: &mut Console,
     app: &laravel::Application,
 ) -> laravel::Result<()> {
-    if let Some(input) = rg_json {
-        rg_search::run(
-            &input,
-            query.as_deref().context("missing query")?,
-            &args,
-            function_context,
-            explain,
-        )
-        .await?;
-        return Ok(());
-    }
     let selected_model = &app.config().section::<crate::config::ModelSettings>().name;
     let model = SearchIndex::new(selected_model)?;
     let encoder = if args.mode == Ranking::Lexical && !scope_flags.refresh {
@@ -670,6 +649,9 @@ async fn review(
     /// Refresh the registered checkout before indexed enrichment.
     #[arg(long)]
     refresh: bool,
+    /// Fail unless index evidence coverage is complete (defaults token budget to 2000).
+    #[arg(long)]
+    require_index: bool,
     /// Print machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -682,22 +664,10 @@ async fn review(
         budget,
         json,
         refresh,
+        require_index,
         &encoder,
     )
     .await
-}
-
-/// Assemble cited review context for a unified Git diff read from stdin.
-#[command("review-context")]
-async fn review_context(
-    #[arg(long)] root: Option<PathBuf>,
-    #[arg(long, default_value_t = 2000)] budget: usize,
-    /// Print machine-readable JSON.
-    #[arg(long)]
-    json: bool,
-    encoder: Inject<Encoder>,
-) -> laravel::Result<()> {
-    crate::review_client::context(root.as_deref(), budget, json, &encoder).await
 }
 
 /// Suggest current citations for a retired handle using index history.

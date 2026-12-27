@@ -1,5 +1,20 @@
 # Run the embedding server as a service
 
+<p>
+  <a href="../README.md">Home</a> ·
+  <a href="setup.md">Setup</a> ·
+  <a href="commands.md">Commands</a> ·
+  <a href="http.md">HTTP API</a> ·
+  <strong>Services</strong> ·
+  <a href="../BENCHMARK.md">Benchmarks</a>
+</p>
+
+| Platform | Template | Jump to |
+| :--- | :--- | :--- |
+| **macOS** | `deploy/launchd/com.dotcommander.semlar.plist` | [launchd user agent](#macos-launchd-user-agent) |
+| **Linux** | `deploy/systemd/semlar.service` | [systemd user unit](#linux-systemd-user-unit) |
+| **Docker** | `deploy/docker/compose.yaml` | [Docker and Compose](#docker-and-compose) |
+
 The templates in `deploy/` start `semlar serve --preload` with persistent model storage. Install a model before starting a service. Preload fails with a nonzero exit when the default model cannot load, so repair or reinstall its assets before restarting. Each host endpoint binds to `127.0.0.1:8787`. Embedding endpoints work without PostgreSQL. Indexed search still requires its configured PostgreSQL database.
 
 The native templates select `potion-base-32M` and explicitly set its asset directory under `$HOME/.local/share/sem-rs/models/`. If you change the model, change both `SEMLAR_MODEL` and `SEMLAR_MODEL_DIR` in the template and prepare the matching assets. Explicit directory settings also override a saved `model_dir` configuration.

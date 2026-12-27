@@ -133,17 +133,9 @@ const COMMANDS: &[Descriptor] = &[
     descriptor(
         "review",
         "patch_review",
-        "Cite supplied patch hunks with optional indexed enrichment",
+        "Cite supplied patch hunks with optional or required indexed enrichment",
         false,
         false,
-        true,
-    ),
-    descriptor(
-        "review-context",
-        "patch_review",
-        "Assemble index-verified review context with a token budget",
-        true,
-        true,
         true,
     ),
     descriptor(

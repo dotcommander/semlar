@@ -125,6 +125,7 @@ impl Drop for Server {
 fn discovery_server(data: &std::path::Path) -> Result<Server> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_semlar"));
     command
+        .env("HOME", data)
         .env("XDG_DATA_HOME", data)
         .env("SEMLAR_MODEL", BASE)
         .env("SEMLAR_MODEL_DIR", data.join("sem-rs/models").join(BASE))
@@ -353,32 +354,16 @@ fn indexed_directory_scope_matches_cli_and_http() -> Result<()> {
             assert_eq!(status, 422, "{body}: {error}");
         }
     }
-    let conflict = fixture.output(
-        BASE,
-        &[
-            "search",
-            query,
-            "--root",
-            root,
-            "--dir",
-            dir,
-            "--rg-json",
-            "-",
-        ],
-        "",
-    )?;
-    assert!(!conflict.status.success());
-    let error = String::from_utf8(conflict.stderr)?;
-    assert!(
-        error.contains("--rg-json") && error.contains("--dir"),
-        "{error}"
-    );
     Ok(())
 }
 
 #[test]
 #[ignore = "requires PostgreSQL, curl and both pinned model assets"]
 fn http_search_and_context_match_filtered_cli_for_each_model_and_mode() -> Result<()> {
+    compare_indexed_routes(&[BASE, CODE])
+}
+
+fn compare_indexed_routes(models: &[&str]) -> Result<()> {
     let fixture = Fixture::new()?;
     let root = fixture.root("project")?;
     let other = fixture.root("other")?;
@@ -392,9 +377,42 @@ fn http_search_and_context_match_filtered_cli_for_each_model_and_mode() -> Resul
         "#[test]\nfn retry_pending_job_elsewhere() {}\n",
     )?;
     let root_path = root.to_str().unwrap();
-    for model in [BASE, CODE] {
+    for &model in models {
         fixture.index(model, &[&root, &other])?;
         let server = Server::start(&fixture, model)?;
+        let cli = fixture.json(model, &["status", "--root", root_path, "--json"])?;
+        let (status, snapshot) = server.post("/api/status", &json!({"root":root_path}))?;
+        assert_eq!(status, 200, "{snapshot}");
+        assert_eq!(snapshot, cli);
+        let identity = snapshot["model_identity"]
+            .as_str()
+            .context("indexed identity")?;
+        let ready = Command::new("curl")
+            .args([
+                "-fsS",
+                "--max-time",
+                "135",
+                "-D",
+                "-",
+                &format!("{}/ready", server.origin),
+            ])
+            .output()?;
+        ensure!(ready.status.success(), "readiness failed for {model}");
+        let raw = String::from_utf8(ready.stdout)?;
+        let (headers, body) = raw
+            .split_once("\r\n\r\n")
+            .context("missing readiness body")?;
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.split_once(':').is_some_and(|(key, value)| key
+                    .eq_ignore_ascii_case("x-semlar-model-identity")
+                    && value.trim() == identity))
+        );
+        let ready: Value = serde_json::from_str(body)?;
+        assert_eq!(ready["model"], model);
+        assert_eq!(ready["dim"], app::IndexedModel::parse(model)?.dimensions());
+        assert_eq!(ready["status"], "ready");
         for mode in ["lexical", "semantic", "hybrid"] {
             let query = "retry_pending_job";
             let cli = fixture.json(

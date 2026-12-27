@@ -31,7 +31,7 @@ pub(crate) async fn with_prepared_query<T>(
 }
 
 use crate::{
-    SearchModel,
+    IndexedModel, SearchModel,
     config::ModelSettings,
     search_model::{self, ModelKind},
 };
@@ -163,8 +163,8 @@ impl Encoder {
     }
 
     pub async fn model_dimensions(&self, name: &str) -> Option<usize> {
-        if let Ok(kind) = ModelKind::parse(name) {
-            return Some(kind.dimensions());
+        if let Some(dimensions) = builtin_dimensions(name) {
+            return Some(dimensions);
         }
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -193,8 +193,8 @@ impl Encoder {
     }
 
     pub fn indexed_name(&self) -> laravel::Result<&'static str> {
-        match ModelKind::parse(self.name()) {
-            Ok(kind @ (ModelKind::Base | ModelKind::Code)) => Ok(kind.name()),
+        match IndexedModel::parse(self.name()) {
+            Ok(kind) => Ok(kind.name()),
             _ => laravel::abort!(
                 422,
                 format!(
@@ -210,6 +210,10 @@ impl Encoder {
         self.load().await
     }
 
+    pub(crate) async fn ready(&self) -> laravel::Result<Arc<SearchModel>> {
+        self.load().await
+    }
+
     pub(crate) async fn load(&self) -> laravel::Result<Arc<SearchModel>> {
         self.load_named(self.name()).await
     }
@@ -222,7 +226,7 @@ impl Encoder {
             .then(|| self.directory.clone())
             .flatten();
         let (generation, dir) = tokio::task::spawn_blocking(move || {
-            let metadata = if ModelKind::parse(&selected).is_ok() {
+            let metadata = if builtin_dimensions(&selected).is_some() {
                 None
             } else {
                 Some(search_model::registered_model(&selected)?)
@@ -279,8 +283,15 @@ impl Encoder {
     }
 }
 
+pub(crate) fn builtin_dimensions(name: &str) -> Option<usize> {
+    IndexedModel::parse(name)
+        .map(IndexedModel::dimensions)
+        .or_else(|_| ModelKind::parse(name).map(ModelKind::dimensions))
+        .ok()
+}
+
 fn model_generation(name: &str) -> anyhow::Result<Option<String>> {
-    if ModelKind::parse(name).is_ok() {
+    if builtin_dimensions(name).is_some() {
         Ok(None)
     } else {
         Ok(Some(search_model::registered_model(name)?.identity))

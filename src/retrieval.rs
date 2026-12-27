@@ -1,6 +1,6 @@
 //! Laravel-ranked passages and source-attributed context measured by the selected tokenizer.
 use crate::{
-    CODE_MODEL, MODEL, SearchModel,
+    SearchModel,
     models::{BasePassage, CodePassage},
 };
 use laravel::Result;
@@ -273,10 +273,7 @@ async fn load_hits(
 
 impl SearchIndex {
     pub fn new(model_name: &str) -> Result<Self> {
-        require!(
-            matches!(model_name, MODEL | CODE_MODEL),
-            "unsupported search model {model_name:?}"
-        );
+        crate::IndexedModel::parse(model_name)?;
         Ok(Self {
             model_name: model_name.to_owned(),
         })
@@ -310,6 +307,10 @@ impl SearchIndex {
             None
         } else {
             let encoder = laravel::resolve::<crate::services::Encoder>().await?;
+            require!(
+                encoder.indexed_name()? == self.model_name,
+                "index and query model differ; select the matching encoder"
+            );
             let model = encoder.load_indexed().await?;
             let text = query.to_owned();
             Some(
@@ -372,10 +373,9 @@ impl SearchIndex {
             let rerank = options.rerank.unwrap_or(false);
             let (keys, explanations) =
                 crate::ranked_search::capture(options.explain, rerank, prefix, async {
-                    let keys = if self.model_name == MODEL {
-                        ranked_keys!(BasePassage, query, limit, mode, &kinds, root)
-                    } else {
-                        ranked_keys!(CodePassage, query, limit, mode, &kinds, root)
+                    let keys = match crate::IndexedModel::parse(&self.model_name)? {
+                        crate::IndexedModel::Base => ranked_keys!(BasePassage, query, limit, mode, &kinds, root),
+                        crate::IndexedModel::Code => ranked_keys!(CodePassage, query, limit, mode, &kinds, root),
                     };
                     Ok::<_, laravel::Error>(keys)
                 })
@@ -442,6 +442,10 @@ impl SearchIndex {
         tokenizer: Option<&SearchModel>,
     ) -> Result<ContextResult> {
         require!(
+            tokenizer.is_none_or(|model| model.name() == self.model_name),
+            "index and context tokenizer differ; select the matching encoder"
+        );
+        require!(
             (1..=1000).contains(&limit),
             "limit must be between 1 and 1000"
         );
@@ -480,7 +484,7 @@ fn assemble_context_budget(
         budget_unit: if tokenizer.is_some() { "token" } else { "byte" },
         used_tokens: 0,
         used_bytes: 0,
-        tokenizer: tokenizer.map(|model| format!("{}/wordpiece", model.name())),
+        tokenizer: tokenizer.map(|model| crate::search_model::tokenizer_name(model.name())),
         omitted_hits: 0,
         duplicate_hits: 0,
         snapshot: None,
@@ -642,7 +646,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        for name in [MODEL, CODE_MODEL] {
+        for name in [crate::MODEL, crate::CODE_MODEL] {
             let model = SearchModel::load(name, &crate::search_model_dir(name)?)?;
             for budget in 0..=100 {
                 let mut expected = String::new();

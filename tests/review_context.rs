@@ -28,18 +28,19 @@ fn setup() -> Result<(Fixture, std::path::PathBuf)> {
 
 fn review(fixture: &Fixture, patch: &str, root: Option<&Path>, budget: usize) -> Result<Value> {
     let budget = budget.to_string();
-    let mut args = vec!["review-context", "--json", "--budget", &budget];
+    let mut args = vec!["review", "--require-index", "--json", "--budget", &budget];
     if let Some(root) = root {
         args.extend(["--root", root.to_str().unwrap()]);
     }
     let output = fixture.output(BASE, &args, patch)?;
-    let result: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+    let mut result: Value = serde_json::from_slice(&output.stdout).with_context(|| {
         format!(
-            "review-context failed: {}",
+            "review --require-index failed: {}",
             String::from_utf8_lossy(&output.stderr)
         )
     })?;
-    let status = result["status"]
+    let index_evidence = result["index_evidence"].clone();
+    let status = index_evidence["status"]
         .as_str()
         .context("missing review coverage status")?;
     ensure!(
@@ -50,6 +51,20 @@ fn review(fixture: &Fixture, patch: &str, root: Option<&Path>, budget: usize) ->
         output.status.success() == (status == "complete"),
         "exit status disagrees with coverage: {result}"
     );
+    // Project index coverage fields for concise assertions across legacy cases.
+    let unmatched: Vec<Value> = array(&index_evidence, "hunks")
+        .iter()
+        .filter(|h| h["reason"].is_string())
+        .cloned()
+        .collect();
+    let obj = result.as_object_mut().unwrap();
+    obj.insert("status".into(), index_evidence["status"].clone());
+    obj.insert("hunks".into(), index_evidence["hunks"].clone());
+    obj.insert(
+        "omitted_sources".into(),
+        index_evidence["omitted_sources"].clone(),
+    );
+    obj.insert("unmatched_hunks".into(), Value::Array(unmatched));
     Ok(result)
 }
 
@@ -184,7 +199,8 @@ fn mismatching_diffs_abstain_and_committed_content_survives_offline_sources() ->
     let output = fixture.output(
         BASE,
         &[
-            "review-context",
+            "review",
+            "--require-index",
             "--root",
             offline.to_str().unwrap(),
             "--json",
@@ -192,13 +208,14 @@ fn mismatching_diffs_abstain_and_committed_content_survives_offline_sources() ->
         PATCH,
     )?;
     assert!(!output.status.success());
-    let error = String::from_utf8(output.stderr)?;
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    let error = result["index_evidence"]["reason"].as_str().unwrap_or("");
     assert!(
         error.contains(&format!(
             "review root is not registered in this index: {}",
             offline.display()
         )),
-        "{error}"
+        "{result}"
     );
     Ok(())
 }
@@ -527,7 +544,7 @@ fn staged_diff_with_unstaged_content_returns_verifiable_patch_evidence() -> Resu
     );
     let text = fixture.output(
         BASE,
-        &["review-context", "--root", root.to_str().unwrap()],
+        &["review", "--require-index", "--root", root.to_str().unwrap()],
         &patch,
     )?;
     assert!(!text.status.success());

@@ -42,7 +42,7 @@ impl Serve {
         })
         .await??;
         if self.preload {
-            encoder.load().await?;
+            encoder.ready().await?;
         }
         let host = self
             .host

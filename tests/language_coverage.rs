@@ -247,7 +247,10 @@ fn python_v4_refresh_provides_outline_call_ranges_and_patch_declarations() -> Re
     let patch =
         "--- a/queue.py\n+++ b/queue.py\n@@ -4 +4 @@\n-        old()\n+        self.helper()\n";
     let mut child = fixture
-        .command(BASE, &["review-context", "--root", root_arg, "--json"])
+        .command(
+            BASE,
+            &["review", "--require-index", "--root", root_arg, "--json"],
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -260,7 +263,7 @@ fn python_v4_refresh_provides_outline_call_ranges_and_patch_declarations() -> Re
         String::from_utf8_lossy(&output.stderr)
     );
     let review: Value = serde_json::from_slice(&output.stdout)?;
-    assert_eq!(review["status"], "complete");
+    assert_eq!(review["index_evidence"]["status"], "complete");
     assert!(
         array(&review, "sources")
             .iter()

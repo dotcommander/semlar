@@ -161,6 +161,7 @@ pub(crate) async fn outline_in(
     {
         definition_counts.insert(row.try_get(0)?, number(&row, 1)?);
     }
+    store::ensure_exact_index(tx, model, Some(&cited.root)).await?;
     let mut tests = HashMap::<String, Vec<TestReference>>::new();
     for row in rows(
         tx,

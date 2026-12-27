@@ -3614,7 +3614,7 @@ dependencies = [
 
 [[package]]
 name = "semlar"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3625,6 +3625,7 @@ dependencies = [
  "criterion",
  "ignore",
  "laravel-rust",
+ "laravel-rust-core",
  "model2vec-rs",
  "notify",
  "proptest",

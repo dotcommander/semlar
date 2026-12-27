@@ -1,10 +1,8 @@
 //! Collect question matches from the same confined source tree used for indexing.
-use super::{
-    Block, FILE_BYTES, INPUT_BYTES, MAX_RECORDS, SOURCE_BYTES, Span, append_blocks, question::Query,
-};
+use super::{Block, FILE_BYTES, INPUT_BYTES, MAX_RECORDS, SOURCE_BYTES, Span, append_blocks};
 use crate::{passages, store};
 use anyhow::{Context, Result, ensure};
-use regex::bytes::{Regex, RegexBuilder};
+use regex::bytes::Regex;
 use std::{io::Read, path::Path};
 
 #[derive(Default)]
@@ -15,11 +13,12 @@ struct Budget {
     windows: usize,
 }
 
-pub(super) fn blocks(root: &Path, query: &Query, directory: Option<&Path>) -> Result<Vec<Block>> {
-    let literals = query.candidates().map(regex::escape).collect::<Vec<_>>();
-    let matcher = RegexBuilder::new(&literals.join("|"))
-        .case_insensitive(true)
-        .build()?;
+pub(super) fn blocks(
+    root: &Path,
+    matcher: &Regex,
+    overlap_bytes: usize,
+    directory: Option<&Path>,
+) -> Result<Vec<Block>> {
     let held = store::source_files::SourceRoot::open(root)?;
     let mut budget = Budget::default();
     let mut blocks = Vec::new();
@@ -49,14 +48,8 @@ pub(super) fn blocks(root: &Path, query: &Query, directory: Option<&Path>) -> Re
         let inode = None;
         if metadata.len() > FILE_BYTES {
             let file = held.open_file(path, &metadata, inode)?;
-            // Unicode simple case folding can match up to four bytes per character.
-            let overlap = query
-                .candidates()
-                .map(|term| term.chars().count() * 4)
-                .max()
-                .unwrap_or(0);
             ensure!(
-                !stream_matches(file, &matcher, overlap)?,
+                !stream_matches(file, matcher, overlap_bytes)?,
                 "matching source exceeds byte budget: {}",
                 path.display()
             );
@@ -76,7 +69,7 @@ pub(super) fn blocks(root: &Path, query: &Query, directory: Option<&Path>) -> Re
         );
         let source = std::str::from_utf8(&bytes)
             .with_context(|| format!("matching source must be UTF-8: {}", path.display()))?;
-        let spans = context_spans(source, &matcher, &mut budget)?;
+        let spans = context_spans(source, matcher, &mut budget)?;
         append_blocks(path, source, spans, true, &mut budget.windows, &mut blocks)?;
     }
     held.verify_path(root)?;

@@ -34,6 +34,8 @@ fn emits_error(line: &str) -> bool {
         "return Err(",
         "return Err (",
         "bail!(",
+        "ensure!(",
+        "require!(",
         "panic!(",
         "return errors.",
         "return fmt.Errorf(",
@@ -135,6 +137,18 @@ mod tests {
             guard_strength(
                 &query,
                 "if cfg.JobTimeout == 0 {\n return fmt.Errorf(\"missing job timeout\")"
+            ) > 0.0
+        );
+        assert!(
+            guard_strength(
+                &query,
+                "if cfg.job_timeout == 0 {\n ensure!(false, \"missing job timeout\")"
+            ) > 0.0
+        );
+        assert!(
+            guard_strength(
+                &query,
+                "if cfg.job_timeout == 0 {\n require!(false, \"missing job timeout\")"
             ) > 0.0
         );
         for text in [

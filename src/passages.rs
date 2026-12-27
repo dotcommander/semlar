@@ -1,6 +1,6 @@
 //! Source passages with exact excerpts and a bounded embedding token count.
 use anyhow::{Result, ensure};
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 use tree_sitter::{Language, Node, Parser};
 
 mod structure;
@@ -16,7 +16,6 @@ pub(crate) struct Passage {
     pub kind: String,
     pub signature: String,
     pub declaration_line: usize,
-    pub calls: Vec<String>,
     pub start_byte: usize,
     pub end_byte: usize,
     pub tokens: usize,
@@ -221,7 +220,6 @@ struct Span {
     test: bool,
     signature: String,
     declaration_line: usize,
-    calls: Vec<(usize, String)>,
 }
 
 #[cfg(test)]
@@ -307,13 +305,7 @@ fn extract_inner(
         if response_budget.is_none() {
             structure = structure::from_tree(tree.root_node(), text);
         }
-        code_spans(
-            path,
-            tree.root_node(),
-            text,
-            &structure.legacy_calls,
-            &mut spans,
-        );
+        code_spans(path, tree.root_node(), text, &mut spans);
         spans
     } else {
         Vec::new()
@@ -435,13 +427,7 @@ pub(crate) fn walk_named<'tree>(root: Node<'tree>, mut descend: impl FnMut(Node<
     }
 }
 
-fn code_spans(
-    path: &Path,
-    root: Node<'_>,
-    source: &str,
-    calls: &[(usize, String)],
-    spans: &mut Vec<Span>,
-) {
+fn code_spans(path: &Path, root: Node<'_>, source: &str, spans: &mut Vec<Span>) {
     let python = matches!(code_language(path), Some(CodeLanguage::Python));
     walk_named(root, |node| {
         let selected = matches!(
@@ -538,8 +524,6 @@ fn code_spans(
                 .chars()
                 .take(512)
                 .collect();
-            let first_call = calls.partition_point(|(offset, _)| *offset < node.start_byte());
-            let after_calls = calls.partition_point(|(offset, _)| *offset < end);
             spans.push(Span {
                 start,
                 end,
@@ -548,7 +532,6 @@ fn code_spans(
                 test,
                 signature,
                 declaration_line: node.start_position().row + 1,
-                calls: calls[first_call..after_calls].to_vec(),
             });
             return python && node.kind() == "class_definition";
         }
@@ -578,43 +561,6 @@ pub(crate) fn identifier_words(text: &str) -> String {
         }
     }
     words.join(" ")
-}
-
-fn legacy_call_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    if matches!(
-        node.kind(),
-        "call"
-            | "call_expression"
-            | "function_call_expression"
-            | "member_call_expression"
-            | "scoped_call_expression"
-    ) {
-        let target = node
-            .child_by_field_name("function")
-            .or_else(|| node.child_by_field_name("name"));
-        return target.and_then(|target| terminal_name(target, source));
-    }
-    None
-}
-
-fn terminal_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    let mut pending = vec![node];
-    while let Some(node) = pending.pop() {
-        if matches!(node.kind(), "identifier" | "field_identifier" | "name") {
-            return source.get(node.byte_range());
-        }
-        if let Some(child) = ["field", "attribute", "name", "function"]
-            .iter()
-            .find_map(|field| node.child_by_field_name(field))
-        {
-            pending.push(child);
-        } else {
-            // Search the last named child first, matching the rightmost terminal name.
-            let mut cursor = node.walk();
-            pending.extend(node.named_children(&mut cursor));
-        }
-    }
-    None
 }
 
 fn has_function_value(node: Node<'_>) -> bool {
@@ -683,7 +629,6 @@ fn markdown_spans(text: &str) -> Vec<Span> {
                 test: false,
                 signature: String::new(),
                 declaration_line: 0,
-                calls: Vec::new(),
             });
             headings.push((run, Arc::from(title)));
         }
@@ -787,19 +732,6 @@ fn append_chunks(
                     String::new()
                 },
                 declaration_line: span.map_or(0, |span| span.declaration_line),
-                calls: if indexing {
-                    span.map_or_else(Vec::new, |span| {
-                        span.calls
-                            .iter()
-                            .filter(|(offset, _)| *offset >= start && *offset < cut)
-                            .map(|(_, name)| name.clone())
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect()
-                    })
-                } else {
-                    Vec::new()
-                },
                 kind: if note {
                     "note"
                 } else if test {
@@ -956,7 +888,13 @@ mod tests {
             .unwrap();
         assert_eq!(method.kind, "test");
         assert!(method.text.starts_with("@trace"));
-        assert_eq!(method.calls, ["helper"]);
+        let calls: Vec<&str> = structure
+            .calls
+            .iter()
+            .filter(|c| method.start_byte < c.end_byte && method.end_byte > c.start_byte)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(calls, ["helper"]);
         let ordinary = passages
             .iter()
             .find(|passage| passage.symbol == "ordinary")
@@ -975,8 +913,8 @@ mod tests {
     #[test]
     fn python_nested_class_headers_keep_only_their_own_calls_and_test_kind() {
         let source = "class TestOuter(make_base()):\n    class Inner(other_base()):\n        def deliver(self):\n            self.helper()\n\nclass Ordinary:\n    def run(self):\n        ordinary_call()\n";
-        let (passages, _) = extract_for_index(Path::new("queue.py"), source, &count).unwrap();
-        for (symbol, calls, kind) in [
+        let (passages, structure) = extract_for_index(Path::new("queue.py"), source, &count).unwrap();
+        for (symbol, expected_calls, kind) in [
             ("TestOuter", vec!["make_base"], "test"),
             ("Inner", vec!["other_base"], "test"),
             ("deliver", vec!["helper"], "test"),
@@ -984,7 +922,13 @@ mod tests {
             ("run", vec!["ordinary_call"], "code"),
         ] {
             let passage = passages.iter().find(|p| p.symbol == symbol).unwrap();
-            assert_eq!(passage.calls, calls, "{symbol}");
+            let calls: Vec<&str> = structure
+                .calls
+                .iter()
+                .filter(|c| passage.start_byte < c.end_byte && passage.end_byte > c.start_byte)
+                .map(|c| c.name.as_str())
+                .collect();
+            assert_eq!(calls, expected_calls, "{symbol}");
             assert_eq!(passage.kind, kind, "{symbol}");
             assert_eq!(passage.text, source[passage.start_byte..passage.end_byte]);
         }
@@ -1002,7 +946,6 @@ mod tests {
             assert_eq!(passages[0].text, source);
             assert!(passages[0].symbol.is_empty());
             assert_eq!(passages[0].declaration_line, 0);
-            assert!(passages[0].calls.is_empty());
         }
         assert_eq!(
             structural_capability(Path::new("guide.md")),
@@ -1071,13 +1014,10 @@ mod tests {
         let text = "fn caller() { first(); second(); }";
         let path = Path::new("source.rs");
         let http = extract_for_response(path, text, 4, 64, &count).unwrap();
-        assert!(
-            http.iter()
-                .all(|p| p.signature.is_empty() && p.calls.is_empty())
-        );
-        let indexed = extract_with_budget(path, text, 4, &count).unwrap();
+        assert!(http.iter().all(|p| p.signature.is_empty()));
+        let (indexed, structure) = extract_inner(path, text, 4, &count, None).unwrap();
         assert!(indexed.iter().any(|p| !p.signature.is_empty()));
-        assert!(indexed.iter().any(|p| !p.calls.is_empty()));
+        assert!(!structure.calls.is_empty());
         assert_eq!(
             serde_json::to_value(http).unwrap(),
             serde_json::to_value(indexed).unwrap()
@@ -1138,7 +1078,7 @@ mod tests {
             "// Choose a candidate path from configured locations.\nfn getCandidatePaths() {{\n{}client.resolvePath();\n}}\n",
             "    let padding = 1;\n".repeat(40)
         );
-        let passages = extract(Path::new("paths.rs"), &text, &count).unwrap();
+        let (passages, structure) = extract_for_index(Path::new("paths.rs"), &text, &count).unwrap();
         let named: Vec<_> = passages
             .iter()
             .filter(|p| p.symbol == "getCandidatePaths")
@@ -1153,7 +1093,11 @@ mod tests {
         }
         let references: Vec<_> = named
             .iter()
-            .filter(|p| p.calls.contains(&"resolvePath".into()))
+            .filter(|p| {
+                structure.calls.iter().any(|c| {
+                    c.name == "resolvePath" && p.start_byte < c.end_byte && p.end_byte > c.start_byte
+                })
+            })
             .collect();
         assert_eq!(references.len(), 1);
         assert!(references[0].text.contains("client.resolvePath()"));
@@ -1161,14 +1105,21 @@ mod tests {
             passages.iter().map(|p| p.text.as_str()).collect::<String>(),
             text.strip_suffix('\n').unwrap()
         );
-        let go = extract(
+        let (go, go_structure) = extract_for_index(
             Path::new("paths.go"),
             "package paths\nfunc Candidate() { client.ResolvePath(); helpers.Clean() }",
             &count,
         )
         .unwrap();
         let function = go.iter().find(|p| p.symbol == "Candidate").unwrap();
-        assert_eq!(function.calls, vec!["Clean", "ResolvePath"]);
+        let mut go_calls: Vec<&str> = go_structure
+            .calls
+            .iter()
+            .filter(|c| function.start_byte < c.end_byte && function.end_byte > c.start_byte)
+            .map(|c| c.name.as_str())
+            .collect();
+        go_calls.sort();
+        assert_eq!(go_calls, vec!["Clean", "ResolvePath"]);
     }
 
     #[test]

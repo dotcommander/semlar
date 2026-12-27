@@ -130,6 +130,7 @@ pub async fn impact(
             end_line,
         });
     }
+    crate::store::ensure_exact_index(&mut tx, model, Some(&target.root)).await?;
     let mut matches = evidence::rows(
         &mut tx,
         model,
@@ -137,8 +138,9 @@ pub async fn impact(
         SELECT p.id,p.path,p.symbol,p.kind,p.start_line,p.end_line,p.text
         FROM {passages} p
         WHERE p.root=$1 AND EXISTS (
-            SELECT 1 FROM passage_calls c
-            WHERE c.model=$2 AND c.root=p.root AND c.passage_id=p.id AND c.name=$3
+            SELECT 1 FROM call_occurrences c
+            WHERE c.model=$2 AND c.root=p.root AND c.path=p.path AND c.name=$3
+              AND p.start_byte < c.end_byte AND p.end_byte > c.start_byte
         )
         ORDER BY p.path,p.start_line,p.end_line,p.id LIMIT $4
     "#,

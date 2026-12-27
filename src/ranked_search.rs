@@ -1,6 +1,5 @@
 //! PostgreSQL ranking behind Semlar's registered Laravel Search engine.
 mod diagnostic;
-mod named_command;
 
 use laravel::db::{AnyQuery, Vector, sqlx::AssertSqlSafe};
 use laravel::search::{Hits, Ranking, Search};
@@ -24,8 +23,6 @@ pub struct RankExplanation {
     pub rerank_boost: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic_boost: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub command_promotion: Option<named_command::Promotion>,
     pub rerank_from_rank: Option<usize>,
 }
 
@@ -67,21 +64,6 @@ impl std::fmt::Display for RankExplanation {
         }
         if let Some(boost) = self.diagnostic_boost {
             write!(formatter, ", matching guard and error {boost:.4}")?;
-        }
-        if let Some(promotion) = &self.command_promotion {
-            write!(
-                formatter,
-                ", command {} matched [{}]",
-                promotion.command,
-                promotion.symptoms.join(", ")
-            )?;
-            if let Some(caller) = &promotion.called_from {
-                write!(
-                    formatter,
-                    ", indexed call from {caller} to {}",
-                    promotion.symbol
-                )?;
-            }
         }
         if self.rerank_boost > 0.0 {
             write!(
@@ -548,17 +530,7 @@ async fn hybrid_hits(
     let source_query = SourceQuery::new(&request.terms);
     let rerank = CAPTURE.try_with(|state| state.rerank).unwrap_or(false);
     let eligible_kinds: Option<Vec<String>> = scope.kinds.map(serde_json::from_str).transpose()?;
-    let command = if !rerank
-        && eligible_kinds
-            .as_ref()
-            .is_none_or(|kinds| kinds.iter().any(|k| k == "code"))
-    {
-        named_command::Command::parse(&source_query)
-    } else {
-        None
-    };
-    // A named-command comparison needs both leg ranks even on its first page.
-    let window = if command.is_some() || request.count || offset.saturating_add(limit) > 20 {
+    let window = if request.count || offset.saturating_add(limit) > 20 {
         1000
     } else {
         20
@@ -690,12 +662,6 @@ async fn hybrid_hits(
     };
     let mut boosts = HashMap::new();
     let mut diagnostic_boosts = HashMap::new();
-    let mut command_promotions = HashMap::new();
-    if let Some(command) = command {
-        command_promotions = command
-            .promote(scope, &mut scored, text_weight, semantic_weight)
-            .await?;
-    }
     if rerank && source_query.intent == Intent::General {
         if diagnostic::is_diagnostic(&source_query) {
             diagnostic_boosts = diagnostic::rerank(
@@ -732,7 +698,6 @@ async fn hybrid_hits(
                     matched_identifiers,
                     relationship_boost: passage.relation * (text_weight + semantic_weight) / 2.0,
                     score: Some(*score),
-                    command_promotion: command_promotions.remove(&passage.id),
                     diagnostic_boost: diagnostic_boosts.get(&passage.id).copied(),
                     rerank_boost: boosts.get(&passage.id).copied().unwrap_or(0.0),
                     rerank_from_rank: original_ranks.get(&passage.id).copied(),
@@ -919,11 +884,7 @@ async fn related_passages(
         return Ok(Vec::new());
     }
     let table = scope.table;
-    let model = if table == "base_passages" {
-        crate::MODEL
-    } else {
-        crate::CODE_MODEL
-    };
+    let model = crate::IndexedModel::from_table(table)?.name();
     scope.query(format!(r#"
         , targets AS (
             SELECT item->>0 AS root,item->>1 AS symbol,(item->>2)::double precision AS boost
@@ -938,7 +899,8 @@ async fn related_passages(
             SELECT caller.id,max(t.boost) AS relation FROM unambiguous t
             CROSS JOIN LATERAL (
                 SELECT DISTINCT p.id,p.path,p.start_line
-                FROM passage_calls c JOIN eligible p ON p.id=c.passage_id
+                FROM call_occurrences c JOIN eligible p
+                    ON p.root=c.root AND p.path=c.path AND p.start_byte < c.end_byte AND p.end_byte > c.start_byte
                 WHERE c.model=$5 AND c.root=t.root AND c.name=t.symbol
                     AND (NOT $6::boolean OR p.kind='test')
                 ORDER BY p.path,p.start_line,p.id LIMIT 24
@@ -958,10 +920,7 @@ pub(crate) async fn ranked_ids(
     root: Option<&str>,
     kinds: Option<Vec<String>>,
 ) -> Result<Hits> {
-    crate::require!(
-        matches!(table, "base_passages" | "code_passages"),
-        "unsupported passage index {table:?}"
-    );
+    crate::IndexedModel::from_table(table)?;
     crate::require!(
         request.sort.is_empty(),
         "the Semlar search engine supports relevance ordering"
@@ -1035,7 +994,6 @@ pub(crate) async fn ranked_ids(
                         score: None,
                         rerank_boost: 0.0,
                         diagnostic_boost: None,
-                        command_promotion: None,
                         rerank_from_rank: None,
                     },
                 );
@@ -1078,7 +1036,6 @@ mod tests {
             score: Some(score),
             rerank_boost: 0.0,
             diagnostic_boost: None,
-            command_promotion: None,
             rerank_from_rank: None,
         }
     }

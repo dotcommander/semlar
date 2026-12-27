@@ -40,6 +40,31 @@ struct EmbeddingsRequest {
     dimensions: Option<usize>,
     #[serde(default)]
     encoding_format: Encoding,
+    #[serde(default)]
+    input_type: Option<String>,
+}
+
+fn parse_input_type(value: Option<&str>) -> std::result::Result<Role, Response> {
+    match value {
+        None | Some("document") => Ok(Role::Document),
+        Some("query") => Ok(Role::Query),
+        Some(_) => Err(invalid(
+            "input_type must be query or document",
+            Some("input_type"),
+        )),
+    }
+}
+
+#[test]
+fn input_type_maps_query_and_document_roles_and_rejects_other_values() {
+    assert!(matches!(parse_input_type(None), Ok(Role::Document)));
+    assert!(matches!(
+        parse_input_type(Some("document")),
+        Ok(Role::Document)
+    ));
+    assert!(matches!(parse_input_type(Some("query")), Ok(Role::Query)));
+    let error = parse_input_type(Some("passage")).unwrap_err();
+    assert_eq!(error.into_response().status(), 400);
 }
 
 fn dimension_error(requested: Option<usize>, name: &str, expected: usize) -> Option<Response> {
@@ -119,7 +144,10 @@ pub(super) async fn models(encoder: Inject<Encoder>) -> Json<Value> {
     Json(json!({"object": "list", "data": data}))
 }
 
-pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel::Result<Response> {
+pub(super) async fn embeddings(
+    encoder: Inject<Encoder>,
+    body: Bytes,
+) -> laravel::Result<Response> {
     // Serde also accepts positional arrays for structs. This API requires an object.
     if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Ok(invalid("expected a JSON object", None));
@@ -127,6 +155,10 @@ pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel
     let request: EmbeddingsRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(error) => return Ok(invalid(error, None)),
+    };
+    let role = match parse_input_type(request.input_type.as_deref()) {
+        Ok(role) => role,
+        Err(response) => return Ok(response),
     };
     let texts = match request.input {
         Input::Text(text) => vec![text],
@@ -144,8 +176,8 @@ pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel
 
     // Built-in widths are fixed even when assets are unavailable. Registered
     // widths must come from the same immutable encoder that serves this request.
-    if let Ok(kind) = crate::search_model::ModelKind::parse(&selected)
-        && let Some(error) = dimension_error(request.dimensions, &selected, kind.dimensions())
+    if let Some(width) = crate::services::builtin_dimensions(&selected)
+        && let Some(error) = dimension_error(request.dimensions, &selected, width)
     {
         return Ok(error);
     }
@@ -166,7 +198,7 @@ pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel
     }
     let identity = model.identity().to_owned();
     let response = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let encoded = model.encode_batch(&texts, Role::Document)?;
+        let encoded = model.encode_batch(&texts, role)?;
         let prompt_tokens = encoded.token_counts.iter().sum();
         let truncated = serde_json::to_string(&encoded.truncated_indices)?;
         let data = encoded
@@ -201,7 +233,8 @@ pub(super) async fn embeddings(encoder: Inject<Encoder>, body: Bytes) -> laravel
             truncated,
         ))
     })
-    .await??;
+    .await?;
+    let response = response?;
     Ok(Json(response.0)
         .into_response()
         .with_header("x-semlar-model-identity", identity)

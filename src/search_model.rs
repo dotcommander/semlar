@@ -1,4 +1,4 @@
-use crate::{DIM, Embedder, MODEL, default_model_dir};
+use crate::{DIM, MODEL, default_model_dir};
 use anyhow::{Context, Result, bail, ensure};
 use model2vec_rs::model::StaticModel;
 use rayon::prelude::*;
@@ -13,6 +13,13 @@ pub use registry::{
 };
 pub(crate) use registry::{read_assets, remove_bundle};
 
+/// Keep the pinned base tokenizer compatible with sugarme v0.3.0.
+pub(crate) fn base_tokenizer_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut tokenizer: serde_json::Value = serde_json::from_slice(bytes)?;
+    tokenizer["normalizer"]["strip_accents"] = false.into();
+    Ok(serde_json::to_vec(&tokenizer)?)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Role {
     Query,
@@ -23,6 +30,10 @@ pub struct EncodedBatch {
     pub vectors: Vec<Vec<f32>>,
     pub token_counts: Vec<usize>,
     pub truncated_indices: Vec<usize>,
+}
+
+pub(crate) fn tokenizer_name(name: &str) -> String {
+    format!("{name}/wordpiece")
 }
 
 pub const CODE_MODEL: &str = "potion-code-16M-v2";
@@ -77,6 +88,79 @@ pub fn search_model_dir(name: &str) -> Result<PathBuf> {
 /// exact asset bytes and the encoding conventions used to make vectors.
 #[derive(Clone)]
 pub struct SearchModel {
+    encoder: NativeEncoder,
+}
+
+impl SearchModel {
+    pub fn load(name: &str, dir: &Path) -> Result<Self> {
+        Ok(Self {
+            encoder: NativeEncoder::load(name, dir)?,
+        })
+    }
+
+    pub fn load_embedding(name: &str, dir: &Path) -> Result<Self> {
+        Ok(Self {
+            encoder: NativeEncoder::load_embedding(name, dir)?,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        self.encoder.name()
+    }
+
+    pub fn identity(&self) -> &str {
+        self.encoder.identity()
+    }
+
+    pub fn dimensions(&self) -> usize {
+        self.encoder.dimensions()
+    }
+
+    pub fn token_limit(&self) -> Option<usize> {
+        self.encoder.token_limit()
+    }
+
+    pub fn tokens(&self, text: &str) -> Result<usize> {
+        self.encoder.tokens(text)
+    }
+
+    pub(crate) fn independent_section(&self, text: &str) -> bool {
+        self.encoder.independent_section(text)
+    }
+
+    pub fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        Ok(self.encode_batch(texts, Role::Document)?.vectors)
+    }
+
+    pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        let mut vectors = self.embed_batch(&[text.to_owned()])?;
+        Ok(vectors.remove(0))
+    }
+
+    pub fn encode_batch(&self, texts: &[String], role: Role) -> Result<EncodedBatch> {
+        self.encoder.encode_batch(texts, role)
+    }
+
+    pub(crate) fn passage_tokens(&self, text: &str) -> Result<usize> {
+        self.tokens(text)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wordpiece_framed_ids(
+        &self,
+        text: &str,
+        cls: u32,
+        sep: u32,
+        max_length: usize,
+    ) -> Result<Vec<u32>> {
+        self.encoder
+            .model
+            .wordpiece_framed_ids(text, cls, sep, max_length)
+    }
+}
+
+#[derive(Clone)]
+struct NativeEncoder {
     model: StaticModel,
     kind: Option<ModelKind>,
     name: String,
@@ -85,7 +169,7 @@ pub struct SearchModel {
     document_prefix: String,
 }
 
-impl SearchModel {
+impl NativeEncoder {
     pub fn load(name: &str, dir: &Path) -> Result<Self> {
         let kind = ModelKind::parse(name)?;
         let assets = read_assets(dir).with_context(|| {
@@ -110,7 +194,8 @@ impl SearchModel {
             );
         }
         let model = if kind == ModelKind::Base {
-            Embedder::from_assets(&tokenizer, &weights, &config)?.0
+            StaticModel::from_bytes(base_tokenizer_bytes(&tokenizer)?, &weights, &config, Some(true))?
+                .retain_unknown_row()?
         } else {
             StaticModel::from_bytes(tokenizer, weights, config, Some(true))?
         };
@@ -203,15 +288,8 @@ impl SearchModel {
             .independent_section(text, self.kind == Some(ModelKind::Base))
     }
 
-    pub fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        Ok(self.encode_batch(texts, Role::Document)?.vectors)
-    }
-
-    pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
-        Ok(self.encode_input(text, Role::Document)?.0)
-    }
-
     pub fn encode_batch(&self, texts: &[String], role: Role) -> Result<EncodedBatch> {
+        crate::validate_batch(texts)?;
         let rows: Vec<_> = if texts.len() < 8 {
             texts
                 .iter()
@@ -274,22 +352,6 @@ impl SearchModel {
     }
 }
 
-/// Indexed parallel iteration keeps the input order. Short requests avoid
-/// scheduling overhead, and concurrent batches share Rayon's process-wide pool.
-pub(crate) fn ordered_batch(
-    texts: &[String],
-    encode: impl Fn(&str) -> Result<Vec<f32>> + Sync,
-) -> Result<Vec<Vec<f32>>> {
-    if texts.len() < 8 {
-        return texts.iter().map(|text| encode(text)).collect();
-    }
-    texts
-        .par_iter()
-        .with_min_len(4)
-        .map(|text| encode(text))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,21 +391,23 @@ mod tests {
     #[test]
     fn overflowed_embedding_output_is_rejected() {
         let model = SearchModel {
-            model: StaticModel::from_owned(
-                validation_tokenizer(),
-                vec![0.0, f32::MAX],
-                2,
-                1,
-                false,
-                None,
-                None,
-            )
-            .unwrap(),
-            kind: None,
-            name: "overflow".to_owned(),
-            identity: "overflow".to_owned(),
-            query_prefix: String::new(),
-            document_prefix: String::new(),
+            encoder: NativeEncoder {
+                model: StaticModel::from_owned(
+                    validation_tokenizer(),
+                    vec![0.0, f32::MAX],
+                    2,
+                    1,
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap(),
+                kind: None,
+                name: "overflow".to_owned(),
+                identity: "overflow".to_owned(),
+                query_prefix: String::new(),
+                document_prefix: String::new(),
+            },
         };
         for role in [Role::Query, Role::Document] {
             let error = model
@@ -371,15 +435,16 @@ mod tests {
         for kind in ModelKind::ALL {
             let model =
                 SearchModel::load(kind.name(), &search_model_dir(kind.name()).unwrap()).unwrap();
+            let native = &model.encoder;
             let batch = model.encode_batch(&cases, Role::Document).unwrap();
             for (index, text) in cases.iter().enumerate() {
                 let legacy = match kind {
-                    ModelKind::Base => model
+                    ModelKind::Base => native
                         .model
                         .encode_wordpiece_framed(text, 2, 3, 256)
                         .unwrap(),
-                    ModelKind::Code => model.model.encode_native_wordpiece(text, 256).unwrap(),
-                    ModelKind::Retrieval => model.model.encode_single(text),
+                    ModelKind::Code => native.model.encode_native_wordpiece(text, 256).unwrap(),
+                    ModelKind::Retrieval => native.model.encode_single(text),
                 };
                 assert_eq!(
                     batch.vectors[index]

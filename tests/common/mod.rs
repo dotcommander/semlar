@@ -74,6 +74,7 @@ impl Fixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_semlar"));
         command
             .env("DATABASE_URL", &self.url)
+            .env("SEMLAR_DATABASE_URL", &self.url)
             .env("SEMLAR_MODEL", model)
             .args(args);
         command
